@@ -3,7 +3,7 @@ main = "build/worker/shim.mjs"
 compatibility_date = "2025-05-01"
 
 [build]
-command = "cargo install -q worker-build --locked && worker-build --release"
+command = "cargo install -q worker-build --version '^0.1' --locked && worker-build --release"
 
 # D1 Database for anonymous anti-abuse quota counters, App Attest public keys,
 # one-time auth challenges, and App Store Server API revocation cache.
