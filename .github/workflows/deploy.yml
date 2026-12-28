@@ -1,0 +1,90 @@
+name: Build, Test & Deploy Rust Worker to Cloudflare
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare-worker
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests
+        run: cargo test --locked || cargo test
+
+      - name: Verify wasm32 compilation
+        run: cargo check --target wasm32-unknown-unknown
+
+      - name: Install worker-build
+        run: cargo install worker-build --locked
+
+      - name: Setup Node.js for Wrangler
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Inject D1 database_id from GitHub Secret
+        env:
+          D1_DB_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        run: |
+          if [ -z "$D1_DB_ID" ]; then
+            echo "::error::Missing required GitHub Secret CLOUDFLARE_D1_DATABASE_ID"
+            exit 1
+          fi
+          sed -i "s/00000000-0000-0000-0000-000000000000/${D1_DB_ID}/g" wrangler.toml
+
+      - name: Apply Cloudflare D1 migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 d1 migrations apply appscli-ai-gateway-db --remote
+
+      - name: Deploy Rust Worker to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 deploy
+
+      - name: Sync Worker runtime secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          SESSION_HMAC_SECRET: ${{ secrets.SESSION_HMAC_SECRET }}
+          APPLE_IAP_KEY_ID: ${{ secrets.APPLE_IAP_KEY_ID }}
+          APPLE_IAP_ISSUER_ID: ${{ secrets.APPLE_IAP_ISSUER_ID }}
+          APPLE_IAP_PRIVATE_KEY_PEM: ${{ secrets.APPLE_IAP_PRIVATE_KEY_PEM }}
+          FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
+        run: |
+          put_secret() {
+            local name="$1"
+            local value="$2"
+            if [ -n "$value" ]; then
+              printf '%s' "$value" | npx --yes wrangler@4 secret put "$name"
+            fi
+          }
+          put_secret "DEEPSEEK_API_KEY" "$DEEPSEEK_API_KEY"
+          put_secret "SESSION_HMAC_SECRET" "$SESSION_HMAC_SECRET"
+          put_secret "APPLE_IAP_KEY_ID" "$APPLE_IAP_KEY_ID"
+          put_secret "APPLE_IAP_ISSUER_ID" "$APPLE_IAP_ISSUER_ID"
+          put_secret "APPLE_IAP_PRIVATE_KEY_PEM" "$APPLE_IAP_PRIVATE_KEY_PEM"
+          put_secret "FALLBACK_API_KEY" "$FALLBACK_API_KEY"

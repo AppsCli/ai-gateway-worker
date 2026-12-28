@@ -1,0 +1,49 @@
+name = "appscli-ai-gateway"
+main = "build/worker/shim.mjs"
+compatibility_date = "2025-05-01"
+
+[build]
+command = "cargo install -q worker-build --locked && worker-build --release"
+
+# D1 Database for anonymous anti-abuse quota counters, App Attest public keys,
+# one-time auth challenges, and App Store Server API revocation cache.
+# NOTE: No user accounts or personal data are stored.
+# Replace database_id with your Cloudflare D1 UUID (or override via GitHub Actions).
+[[d1_databases]]
+binding = "DB"
+database_name = "appscli-ai-gateway-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+# Apple Developer Team ID shared across all AppsCli Apple apps
+APPLE_TEAM_ID = "2R74CQ6MD7"
+
+# App Attest enforcement mode:
+#   "preferred" — enforce when device provides App Attest; allow unattested
+#                 older macOS/Simulator/Review devices with stricter cap
+#   "strict"    — require App Attest on all Production requests (Sandbox still allowed for App Review)
+#   "off"       — disable App Attest checks (debug only)
+APP_ATTEST_MODE = "preferred"
+
+# Whether App Store Server API revocation check must succeed when configured:
+#   "true"  — require live Apple Server API check (recommended once APPLE_IAP_* secrets are set)
+#   "false" — fail-open to JWS-only verification if APPLE_IAP_* secrets are not yet configured
+APPLE_SERVER_API_REQUIRED = "false"
+
+# Shared daily quota per Apple subscription (shared across iPhone + iPad + macOS!)
+DAILY_QUOTA_PROD = "50"
+DAILY_QUOTA_SANDBOX = "15"
+DAILY_QUOTA_UNATTESTED_PROD = "25"
+
+# Burst protection per subscription (requests per minute)
+RPM_LIMIT_PER_SUB = "6"
+
+# Global daily token hard cap (circuit breaker across all users)
+GLOBAL_DAILY_TOKEN_CAP = "20000000"
+
+# Default upstream provider settings (API keys are stored as Cloudflare Secrets)
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_CHAT_MODEL = "deepseek-chat"
+DEEPSEEK_REASONER_MODEL = "deepseek-reasoner"
+FALLBACK_BASE_URL = ""
+FALLBACK_MODEL = ""

@@ -1,0 +1,257 @@
+use serde::{Deserialize, Serialize};
+
+/// Model routing class selected server-side per (app_id, task).
+/// Clients can NEVER override the upstream model name directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    Chat,
+    Reasoner,
+}
+
+/// Supported task types accepted by `/v1/ai/generate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTaskKind {
+    Generate,
+    Edit,
+    Repair,
+}
+
+/// Subscription billing cadence mapped from Apple IAP `productId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionTier {
+    Monthly,
+    Yearly,
+}
+
+impl SubscriptionTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Monthly => "monthly",
+            Self::Yearly => "yearly",
+        }
+    }
+}
+
+/// Static configuration for one Apple App Store application served by this gateway.
+///
+/// IMPORTANT for shared iOS + macOS quota:
+/// Each app MUST use Universal Purchase in App Store Connect so iOS, iPadOS, and
+/// macOS share the EXACT same `bundle_id` and `originalTransactionId`.
+/// The gateway hashes `app_id + ":" + originalTransactionId` to enforce a single
+/// 50/day quota across iPhone, iPad, and Mac combined.
+#[derive(Debug, Clone)]
+pub struct AppSpec {
+    pub app_id: &'static str,
+    pub display_name: &'static str,
+    pub bundle_id: &'static str,
+    pub monthly_product_id: &'static str,
+    pub yearly_product_id: &'static str,
+    pub max_prompt_chars: usize,
+    pub max_context_bytes: usize,
+    pub max_output_tokens: u32,
+    pub default_model_tier: ModelTier,
+    pub system_prompt: &'static str,
+}
+
+impl AppSpec {
+    /// Resolves the subscription tier if `product_id` belongs to this app.
+    pub fn tier_for_product(&self, product_id: &str) -> Option<SubscriptionTier> {
+        if product_id == self.monthly_product_id {
+            Some(SubscriptionTier::Monthly)
+        } else if product_id == self.yearly_product_id {
+            Some(SubscriptionTier::Yearly)
+        } else {
+            None
+        }
+    }
+
+    /// Selects the model tier for a task (never client-controlled).
+    pub fn model_tier_for_task(&self, task: AiTaskKind, prefer_reasoner: bool) -> ModelTier {
+        match (self.default_model_tier, task, prefer_reasoner) {
+            (ModelTier::Reasoner, _, _) => ModelTier::Reasoner,
+            (ModelTier::Chat, AiTaskKind::Repair, _) => ModelTier::Chat,
+            (ModelTier::Chat, _, true) => ModelTier::Reasoner,
+            (ModelTier::Chat, _, false) => ModelTier::Chat,
+        }
+    }
+}
+
+/// All AppsCli applications supported by this unified AI Gateway.
+///
+/// Pricing convention across all apps (configured in App Store Connect):
+/// - Monthly AI Membership: US$2.99 / month (`<bundleId>.ai.monthly`)
+/// - Yearly AI Membership:  US$24.99 / year (`<bundleId>.ai.yearly`)
+/// - Shared daily quota:    50 requests / UTC day across iOS + iPadOS + macOS
+pub const APP_REGISTRY: &[AppSpec] = &[
+    AppSpec {
+        app_id: "svg",
+        display_name: "SVG Viewer Editor",
+        bundle_id: "cloud.iothub.vectorviewereditor",
+        monthly_product_id: "cloud.iothub.vectorviewereditor.ai.monthly",
+        yearly_product_id: "cloud.iothub.vectorviewereditor.ai.yearly",
+        max_prompt_chars: 2500,
+        max_context_bytes: 48 * 1024,
+        max_output_tokens: 8192,
+        default_model_tier: ModelTier::Chat,
+        system_prompt: concat!(
+            "You are a dedicated vector illustration & technical diagram SVG engine for SVG Viewer Editor. ",
+            "You ONLY produce or edit clean, self-contained, standards-compliant SVG 1.1/2.0 markup. ",
+            "Refuse general-purpose non-diagram chat, coding, or essay requests politely. ",
+            "Rules: Always include xmlns=\"http://www.w3.org/2000/svg\" and an explicit numeric viewBox. ",
+            "Never emit <script>, event handlers, foreignObject HTML, or external http(s) hrefs. ",
+            "Escape all XML ampersands (&amp;). Organize layers cleanly in semantic <g id=\"...\"> groups, ",
+            "ensure all url(#id) definitions exist in <defs>, avoid clipped elements or overlapping text, ",
+            "and wrap the final SVG in a single ```svg ... ``` fenced block."
+        ),
+    },
+    AppSpec {
+        app_id: "cdr",
+        display_name: "CDR Viewer Editor",
+        bundle_id: "cloud.iothub.cdrviewereditor",
+        monthly_product_id: "cloud.iothub.cdrviewereditor.ai.monthly",
+        yearly_product_id: "cloud.iothub.cdrviewereditor.ai.yearly",
+        max_prompt_chars: 2500,
+        max_context_bytes: 48 * 1024,
+        max_output_tokens: 8192,
+        default_model_tier: ModelTier::Chat,
+        system_prompt: concat!(
+            "You are a dedicated CorelDRAW-compatible vector graphics generator for CDR Viewer Editor. ",
+            "You ONLY generate or edit clean print-ready vector artwork represented as structured SVG ",
+            "compatible with CDR layer/curve/swatch import. Refuse unrelated general chat. ",
+            "Rules: Use clean cubic Bezier <path>, primitive shapes, explicit viewBox in mm or px, ",
+            "semantic <g> layers, solid/linear/radial fills, no scripts, no external links, ",
+            "and return the deliverable inside a single ```svg ... ``` block."
+        ),
+    },
+    AppSpec {
+        app_id: "vsdx",
+        display_name: "Visio VSDX Editor",
+        bundle_id: "cloud.iothub.visioeditor",
+        monthly_product_id: "cloud.iothub.visioeditor.ai.monthly",
+        yearly_product_id: "cloud.iothub.visioeditor.ai.yearly",
+        max_prompt_chars: 2500,
+        max_context_bytes: 48 * 1024,
+        max_output_tokens: 8192,
+        default_model_tier: ModelTier::Chat,
+        system_prompt: concat!(
+            "You are a dedicated Microsoft Visio (VSDX) diagramming engine for Visio Editor. ",
+            "You ONLY generate or modify structured flowcharts, architecture diagrams, org charts, ",
+            "BPMN, UML, and network topologies. Refuse unrelated general chat. ",
+            "Output clean JSON matching the VSDX diagram schema (pages, shapes with id/x/y/w/h/label/style/shapeType, ",
+            "connectors with fromId/toId/label/routing, containers/swimlanes) or SVG when requested by task options, ",
+            "ensuring zero overlapping nodes, orthogonal clean routing, and readable typography."
+        ),
+    },
+    AppSpec {
+        app_id: "circuit",
+        display_name: "PCB & Circuit EDA",
+        bundle_id: "cloud.iothub.pcbeda",
+        monthly_product_id: "cloud.iothub.pcbeda.ai.monthly",
+        yearly_product_id: "cloud.iothub.pcbeda.ai.yearly",
+        max_prompt_chars: 2500,
+        max_context_bytes: 48 * 1024,
+        max_output_tokens: 8192,
+        default_model_tier: ModelTier::Reasoner,
+        system_prompt: concat!(
+            "You are a dedicated electronic schematic & PCB EDA design engine. ",
+            "You ONLY generate or refine electrical schematics, component BOMs, and netlists ",
+            "in structured JSON (components with refDes/value/footprint/x/y/rotation/pins, nets/wires, power symbols). ",
+            "Refuse unrelated general chat. Ensure electrical validity: every pin connection matches its net, ",
+            "include decoupling capacitors, pull-up/current-limiting resistors where required, ",
+            "avoid shorted power rails, floating inputs, or overlapping symbols."
+        ),
+    },
+    AppSpec {
+        app_id: "cad2d",
+        display_name: "CAD 2D / DWG Editor",
+        bundle_id: "cloud.iothub.dwgviewereditor",
+        monthly_product_id: "cloud.iothub.dwgviewereditor.ai.monthly",
+        yearly_product_id: "cloud.iothub.dwgviewereditor.ai.yearly",
+        max_prompt_chars: 2500,
+        max_context_bytes: 48 * 1024,
+        max_output_tokens: 8192,
+        default_model_tier: ModelTier::Reasoner,
+        system_prompt: concat!(
+            "You are a dedicated 2D CAD / DXF engineering drafting engine. ",
+            "You ONLY generate or modify precise 2D technical drawings (mechanical parts, floor plans, elevations) ",
+            "as structured CAD 2D JSON or clean ASCII DXF entities (LINE, LWPOLYLINE, CIRCLE, ARC, DIMENSION, TEXT, LAYER). ",
+            "Refuse unrelated general chat. Use consistent millimeter coordinates, closed profiles for machined contours, ",
+            "standard CAD layers (OUTLINE, CENTER, HIDDEN, DIM, TEXT), and mathematically exact intersections."
+        ),
+    },
+    AppSpec {
+        app_id: "cad3d",
+        display_name: "CAD 3D Parametric Editor",
+        bundle_id: "cloud.iothub.cad3deditor",
+        monthly_product_id: "cloud.iothub.cad3deditor.ai.monthly",
+        yearly_product_id: "cloud.iothub.cad3deditor.ai.yearly",
+        max_prompt_chars: 2500,
+        max_context_bytes: 48 * 1024,
+        max_output_tokens: 8192,
+        default_model_tier: ModelTier::Reasoner,
+        system_prompt: concat!(
+            "You are a dedicated parametric 3D CAD modeling engine. ",
+            "You ONLY generate or modify manifold, watertight 3D CAD models in structured parametric CSG/B-Rep JSON ",
+            "or OpenSCAD code (millimeter units, explicit named parameters, chamfers/fillets, boolean union/difference/intersection). ",
+            "Refuse unrelated general chat. Ensure zero-thickness walls are avoided, boolean cuts extend slightly past faces ",
+            "for clean manifold geometry, and every dimension is physically consistent."
+        ),
+    },
+];
+
+pub fn find_app_by_id(app_id: &str) -> Option<&'static AppSpec> {
+    APP_REGISTRY.iter().find(|a| a.app_id == app_id)
+}
+
+pub fn find_app_by_bundle_id(bundle_id: &str) -> Option<&'static AppSpec> {
+    APP_REGISTRY.iter().find(|a| a.bundle_id == bundle_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_bundle_ids_and_products_are_unique() {
+        let mut app_ids = std::collections::HashSet::new();
+        let mut bundles = std::collections::HashSet::new();
+        let mut products = std::collections::HashSet::new();
+        for app in APP_REGISTRY {
+            assert!(app_ids.insert(app.app_id), "duplicate app_id {}", app.app_id);
+            assert!(bundles.insert(app.bundle_id), "duplicate bundle {}", app.bundle_id);
+            assert!(
+                products.insert(app.monthly_product_id),
+                "duplicate product {}",
+                app.monthly_product_id
+            );
+            assert!(
+                products.insert(app.yearly_product_id),
+                "duplicate product {}",
+                app.yearly_product_id
+            );
+            assert_eq!(
+                app.tier_for_product(app.monthly_product_id),
+                Some(SubscriptionTier::Monthly)
+            );
+            assert_eq!(
+                app.tier_for_product(app.yearly_product_id),
+                Some(SubscriptionTier::Yearly)
+            );
+            assert_eq!(app.tier_for_product("unknown.product"), None);
+        }
+        assert_eq!(APP_REGISTRY.len(), 6);
+    }
+
+    #[test]
+    fn lookup_by_id_and_bundle_match() {
+        let svg = find_app_by_id("svg").expect("svg app");
+        assert_eq!(svg.bundle_id, "cloud.iothub.vectorviewereditor");
+        assert_eq!(
+            find_app_by_bundle_id("cloud.iothub.vectorviewereditor").map(|a| a.app_id),
+            Some("svg")
+        );
+    }
+}

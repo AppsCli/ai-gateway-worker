@@ -1,0 +1,9 @@
+/target
+/build
+/.wrangler
+node_modules/
+.dev.vars
+.DS_Store
+*.pem
+*.p8
+*.cer
