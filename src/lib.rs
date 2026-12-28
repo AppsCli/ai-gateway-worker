@@ -1027,16 +1027,22 @@ mod worker_entry {
             }
         }
 
-        // 2. Validate & tightly cap trial input (prompt <= 1000 chars, context <= 16KB, chat model only).
+        // 2. Validate & tightly cap trial input (prompt <= 1500 chars, context auto-trimmed
+        //    to 16 KB on a UTF-8 char boundary so open drawings never fail with 400, chat model only).
         let mut trial_gen = body.generate.clone();
         trial_gen.history.clear();
         trial_gen.options.prefer_reasoner = false;
-        if trial_gen.prompt.trim().chars().count() > 1000 {
-            return err_response(400, "prompt_too_long", "free trial prompt max 1000 chars");
+        if trial_gen.prompt.trim().chars().count() > 1500 {
+            return err_response(400, "prompt_too_long", "free trial prompt max 1500 chars");
         }
-        if let Some(ctx_str) = &trial_gen.context {
-            if ctx_str.len() > 16 * 1024 {
-                return err_response(400, "context_too_large", "free trial context max 16 KB");
+        if let Some(ctx_str) = &mut trial_gen.context {
+            const MAX_TRIAL_CTX_BYTES: usize = 16 * 1024;
+            if ctx_str.len() > MAX_TRIAL_CTX_BYTES {
+                let mut cut = MAX_TRIAL_CTX_BYTES;
+                while cut > 0 && !ctx_str.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                ctx_str.truncate(cut);
             }
         }
         let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
@@ -1057,7 +1063,7 @@ mod worker_entry {
             Ok(v) => v,
             Err(e) => return err_response(400, "invalid_request", e),
         };
-        upstream_payload.max_tokens = upstream_payload.max_tokens.min(3072);
+        upstream_payload.max_tokens = upstream_payload.max_tokens.min(4096);
 
         // 3. Acquire short-lived atomic in-flight lock to prevent concurrent TOCTOU bypass
         //    across Apple DeviceCheck query_two_bits -> update_two_bits.
