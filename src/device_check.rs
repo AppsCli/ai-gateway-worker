@@ -45,6 +45,24 @@ impl DeviceTrialBits {
 pub const DEVICECHECK_PROD_BASE: &str = "https://api.devicecheck.apple.com";
 pub const DEVICECHECK_DEV_BASE: &str = "https://api.development.devicecheck.apple.com";
 
+/// Lightweight pre-flight sanity check on an Apple `DCDevice.generateToken()` base64 string.
+/// Rejects obviously malformed/garbage inputs before touching D1 or Apple DeviceCheck servers.
+pub fn validate_device_token_format(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("device_token required".into());
+    }
+    if trimmed.len() > 12_000 {
+        return Err("device_token too large".into());
+    }
+    let decoded = crate::crypto::b64_decode(trimmed)
+        .map_err(|_| "device_token must be valid base64".to_string())?;
+    if decoded.len() < 64 || decoded.len() > 8192 {
+        return Err("device_token decoded length out of expected range".into());
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
     use super::*;
@@ -152,7 +170,133 @@ pub mod wasm {
         Ok(())
     }
 
-    /// Enforces global daily free-trial cap and per-IP daily trial cap in D1.
+    /// Acquires a short-lived atomic in-flight lock in D1 (`trial_inflight_locks`)
+    /// so concurrent requests using the same `device_token` or App Attest `key_id`
+    /// cannot race past Apple's 2-bit query/update window.
+    pub async fn acquire_trial_inflight_lock(
+        db: &D1Database,
+        lock_key: &str,
+        ttl_sec: u64,
+        now_sec: u64,
+    ) -> Result<(), (u16, String)> {
+        let expires_at = now_sec.saturating_add(ttl_sec);
+        let res = db
+            .prepare(
+                "INSERT INTO trial_inflight_locks (lock_key, expires_at)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(lock_key) DO UPDATE SET
+                   expires_at = excluded.expires_at
+                 WHERE trial_inflight_locks.expires_at <= ?3",
+            )
+            .bind(&[
+                lock_key.into(),
+                (expires_at as f64).into(),
+                (now_sec as f64).into(),
+            ])
+            .map_err(|e| (500, format!("trial lock bind: {e}")))?
+            .run()
+            .await
+            .map_err(|e| (500, format!("trial lock run: {e}")))?;
+
+        let changes = res
+            .meta()
+            .ok()
+            .flatten()
+            .and_then(|m| m.changes)
+            .unwrap_or(0);
+        if changes == 0 {
+            return Err((
+                429,
+                "A free trial request for this device is already in progress. Please wait a moment."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Releases an in-flight trial lock and performs best-effort expired lock cleanup.
+    pub async fn release_trial_inflight_lock(db: &D1Database, lock_key: &str, now_sec: u64) {
+        if let Ok(stmt) = db
+            .prepare("DELETE FROM trial_inflight_locks WHERE lock_key = ?1")
+            .bind(&[lock_key.into()])
+        {
+            let _ = stmt.run().await;
+        }
+        if let Ok(stmt) = db
+            .prepare("DELETE FROM trial_inflight_locks WHERE expires_at <= ?1")
+            .bind(&[(now_sec as f64).into()])
+        {
+            let _ = stmt.run().await;
+        }
+    }
+
+    /// Enforces a per-IP daily cap on `POST /v1/ai/trial/status` to prevent
+    /// unauthenticated Apple DeviceCheck amplification and D1 write flooding.
+    /// Reads before writing so capped IPs trigger zero D1 writes and zero Apple API calls.
+    pub async fn check_trial_status_ip_guard(
+        db: &D1Database,
+        client_ip: &str,
+        ip_daily_cap: u32,
+        now_sec: u64,
+    ) -> Result<(), (u16, String)> {
+        if ip_daily_cap == 0 {
+            return Ok(());
+        }
+        let day = utc_day_string(now_sec);
+        let ip_hash = sha256_hex(format!("status:{client_ip}:{day}").as_bytes());
+
+        if let Ok(Some(row)) = db
+            .prepare("SELECT req_count FROM trial_ip_daily_usage WHERE ip_day_hash = ?1")
+            .bind(&[ip_hash.clone().into()])
+            .map_err(|e| (500, e.to_string()))?
+            .first::<CountRow>(None)
+            .await
+        {
+            if row.req_count >= ip_daily_cap as i64 {
+                return Err((
+                    429,
+                    "Too many trial status checks from this network today. Please try again later."
+                        .into(),
+                ));
+            }
+        }
+
+        let res = db
+            .prepare(
+                "INSERT INTO trial_ip_daily_usage (ip_day_hash, req_count, updated_at)
+                 VALUES (?1, 1, ?2)
+                 ON CONFLICT(ip_day_hash) DO UPDATE SET
+                   req_count = req_count + 1,
+                   updated_at = excluded.updated_at
+                 WHERE trial_ip_daily_usage.req_count < ?3",
+            )
+            .bind(&[
+                ip_hash.into(),
+                (now_sec as f64).into(),
+                (ip_daily_cap as f64).into(),
+            ])
+            .map_err(|e| (500, e.to_string()))?
+            .run()
+            .await
+            .map_err(|e| (500, e.to_string()))?;
+
+        let changes = res
+            .meta()
+            .ok()
+            .flatten()
+            .and_then(|m| m.changes)
+            .unwrap_or(0);
+        if changes == 0 {
+            return Err((
+                429,
+                "Too many trial status checks from this network today. Please try again later."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforces atomic global daily free-trial cap and per-IP daily trial cap in D1.
     pub async fn check_and_consume_trial_guards(
         db: &D1Database,
         client_ip: &str,
@@ -161,6 +305,25 @@ pub mod wasm {
         now_sec: u64,
     ) -> Result<(), (u16, String)> {
         let day = utc_day_string(now_sec);
+        let ip_hash = sha256_hex(format!("{client_ip}:{day}").as_bytes());
+
+        // Read-first short-circuit so already-capped IPs or days perform zero D1 writes.
+        if ip_daily_cap > 0 {
+            if let Ok(Some(row)) = db
+                .prepare("SELECT req_count FROM trial_ip_daily_usage WHERE ip_day_hash = ?1")
+                .bind(&[ip_hash.clone().into()])
+                .map_err(|e| (500, e.to_string()))?
+                .first::<CountRow>(None)
+                .await
+            {
+                if row.req_count >= ip_daily_cap as i64 {
+                    return Err((
+                        429,
+                        "Too many free trial requests from this network today. Please subscribe to AI Membership.".into(),
+                    ));
+                }
+            }
+        }
 
         if global_daily_cap > 0 {
             if let Ok(Some(row)) = db
@@ -179,7 +342,7 @@ pub mod wasm {
             }
         }
 
-        let ip_hash = sha256_hex(format!("{client_ip}:{day}").as_bytes());
+        // Atomic conditional UPSERT for per-IP cap.
         if ip_daily_cap > 0 {
             let res = db
                 .prepare(
@@ -214,7 +377,40 @@ pub mod wasm {
             }
         }
 
-        if let Ok(stmt) = db
+        // Atomic conditional UPSERT for global daily trial cap.
+        if global_daily_cap > 0 {
+            let res = db
+                .prepare(
+                    "INSERT INTO global_trial_daily_usage (utc_day, req_count, updated_at)
+                     VALUES (?1, 1, ?2)
+                     ON CONFLICT(utc_day) DO UPDATE SET
+                       req_count = req_count + 1,
+                       updated_at = excluded.updated_at
+                     WHERE global_trial_daily_usage.req_count < ?3",
+                )
+                .bind(&[
+                    day.into(),
+                    (now_sec as f64).into(),
+                    (global_daily_cap as f64).into(),
+                ])
+                .map_err(|e| (500, e.to_string()))?
+                .run()
+                .await
+                .map_err(|e| (500, e.to_string()))?;
+
+            let changes = res
+                .meta()
+                .ok()
+                .flatten()
+                .and_then(|m| m.changes)
+                .unwrap_or(0);
+            if changes == 0 {
+                return Err((
+                    503,
+                    "Daily free trial capacity reached. Subscribe to AI Membership for instant access.".into(),
+                ));
+            }
+        } else if let Ok(stmt) = db
             .prepare(
                 "INSERT INTO global_trial_daily_usage (utc_day, req_count, updated_at)
                  VALUES (?1, 1, ?2)
@@ -350,5 +546,16 @@ mod tests {
 
         // 4th attempt is permanently blocked on this physical Apple device.
         assert!(s3.next_after_use().is_none());
+    }
+
+    #[test]
+    fn device_token_format_validation_rejects_junk_and_accepts_realistic_tokens() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+
+        assert!(validate_device_token_format("").is_err());
+        assert!(validate_device_token_format("not-base64!!!").is_err());
+        assert!(validate_device_token_format(&STANDARD.encode([0u8; 16])).is_err());
+        assert!(validate_device_token_format(&STANDARD.encode([0x5au8; 512])).is_ok());
     }
 }

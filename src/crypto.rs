@@ -382,10 +382,12 @@ mod tests {
         let g3 = include_bytes!("../certs/AppleRootCA-G3.der");
         let (_, cert_g3) = x509_parser::parse_x509_certificate(g3).expect("parse AppleRootCA-G3");
         assert_eq!(curve_from_spki(cert_g3.public_key()).unwrap(), EcCurve::P384);
+        assert!(cert_g3.basic_constraints().unwrap().unwrap().value.ca);
 
         let attest = include_bytes!("../certs/Apple_App_Attestation_Root_CA.der");
         let (_, cert_att) =
             x509_parser::parse_x509_certificate(attest).expect("parse App Attest Root CA");
         assert_eq!(curve_from_spki(cert_att.public_key()).unwrap(), EcCurve::P384);
+        assert!(cert_att.basic_constraints().unwrap().unwrap().value.ca);
     }
 }

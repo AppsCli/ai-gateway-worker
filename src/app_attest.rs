@@ -272,6 +272,17 @@ pub async fn verify_attestation_object(
         if now_sec < not_before || now_sec > not_after {
             return Err(format!("App Attest cert[{i}] outside validity window"));
         }
+        if i > 0 {
+            let is_ca = cert
+                .basic_constraints()
+                .ok()
+                .flatten()
+                .map(|bc| bc.value.ca)
+                .unwrap_or(false);
+            if !is_ca {
+                return Err(format!("App Attest cert[{i}] is not a valid CA"));
+            }
+        }
         certs.push(cert);
     }
 

@@ -45,6 +45,10 @@ GLOBAL_DAILY_TOKEN_CAP = "20000000"
 ALLOW_DEV_DEVICECHECK = "true"
 GLOBAL_DAILY_TRIAL_CAP = "300"
 TRIAL_IP_DAILY_CAP = "10"
+TRIAL_STATUS_IP_DAILY_CAP = "60"
+
+# Recommended once a Custom Domain + Cloudflare WAF rate limit is attached:
+# workers_dev = false
 
 # Default upstream provider settings (API keys are stored as Cloudflare Secrets)
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"

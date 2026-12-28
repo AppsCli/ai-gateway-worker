@@ -181,7 +181,7 @@ pub async fn verify_storekit_jws(
         return Err("x5c root certificate does not match pinned Apple Root CA - G3".into());
     }
 
-    // Parse all certificates and validate their time windows.
+    // Parse all certificates and validate their time windows and CA constraints.
     let mut certs = Vec::with_capacity(chain.len());
     for (i, der) in chain.iter().enumerate() {
         let (_, cert) = parse_x509_certificate(der)
@@ -190,6 +190,17 @@ pub async fn verify_storekit_jws(
         let not_after = cert.validity().not_after.timestamp();
         if now_sec < not_before || now_sec > not_after {
             return Err(format!("x5c[{i}] certificate is outside validity window"));
+        }
+        if i > 0 {
+            let is_ca = cert
+                .basic_constraints()
+                .ok()
+                .flatten()
+                .map(|bc| bc.value.ca)
+                .unwrap_or(false);
+            if !is_ca {
+                return Err(format!("x5c[{i}] certificate is not a valid CA"));
+            }
         }
         certs.push(cert);
     }

@@ -144,6 +144,12 @@ pub mod wasm {
             cache_status(db, sub_hash, environment, STATUS_EXPIRED, true, now_sec).await;
             return Err("subscription not found in Apple App Store Server API".into());
         }
+        if status_code >= 400 && status_code < 500 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Apple Server API rejected subscription verification (HTTP {status_code}): {body}"
+            ));
+        }
         if status_code < 200 || status_code >= 300 {
             let body = resp.text().await.unwrap_or_default();
             if required {

@@ -17,16 +17,18 @@ mod worker_entry {
     use crate::apple_jws::verify_storekit_jws;
     use crate::apple_server_api::wasm::{verify_not_revoked, AppleServerApiCredentials};
     use crate::apps::{find_app_by_id, APP_REGISTRY};
-    use crate::crypto::{b64url_encode, sha256_hex};
+    use crate::crypto::sha256_hex;
     use crate::device_check::wasm::{
-        check_and_consume_trial_guards, query_device_trial, update_device_trial,
+        acquire_trial_inflight_lock, check_and_consume_trial_guards, check_trial_status_ip_guard,
+        query_device_trial, release_trial_inflight_lock, update_device_trial,
         DeviceCheckCredentials,
     };
-    use crate::device_check::LIFETIME_FREE_TRIAL_LIMIT;
+    use crate::device_check::{validate_device_token_format, LIFETIME_FREE_TRIAL_LIMIT};
     use crate::quota::wasm::{check_and_consume, peek_quota};
     use crate::quota::QuotaPolicy;
     use crate::session::{
-        mint_session_token, verify_session_token, SessionClaims, SESSION_TTL_SECONDS,
+        mint_challenge_token, mint_session_token, verify_challenge_token, verify_session_token,
+        SessionClaims, CHALLENGE_TOKEN_PREFIX, CHALLENGE_TTL_SECONDS, SESSION_TTL_SECONDS,
     };
     use crate::upstream::{build_upstream_payload, GenerateRequest};
 
@@ -77,14 +79,9 @@ mod worker_entry {
     #[derive(Deserialize)]
     struct StoredAttestKey {
         bundle_id: String,
+        environment: String,
         public_key_uncomp: String,
         sign_count: i64,
-    }
-
-    #[derive(Deserialize)]
-    struct ChallengeRow {
-        purpose: String,
-        expires_at: i64,
     }
 
     #[derive(Serialize)]
@@ -206,45 +203,127 @@ mod worker_entry {
         )
     }
 
-    fn generate_nonce() -> String {
-        let mut buf = [0u8; 24];
-        let _ = getrandom::getrandom(&mut buf);
-        b64url_encode(&buf)
+    fn verify_challenge_precheck(
+        nonce: &str,
+        expected_purpose: &str,
+        secret: &[u8],
+        now_sec: u64,
+    ) -> std::result::Result<Option<u64>, String> {
+        if nonce.starts_with(CHALLENGE_TOKEN_PREFIX) {
+            let exp = verify_challenge_token(nonce, expected_purpose, secret, now_sec)?;
+            Ok(Some(exp))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn consume_challenge(
         db: &D1Database,
         nonce: &str,
         expected_purpose: &str,
-        now_sec: i64,
+        secret: &[u8],
+        now_sec: u64,
     ) -> std::result::Result<(), String> {
-        let row = db
-            .prepare("SELECT purpose, expires_at FROM auth_challenges WHERE nonce = ?1")
-            .bind(&[nonce.into()])
-            .map_err(|e| e.to_string())?
-            .first::<ChallengeRow>(None)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "challenge not found or already consumed".to_string())?;
-
-        // Delete immediately so each challenge is strictly single-use.
-        if let Ok(stmt) = db
-            .prepare("DELETE FROM auth_challenges WHERE nonce = ?1")
-            .bind(&[nonce.into()])
+        if let Some(expires_at) =
+            verify_challenge_precheck(nonce, expected_purpose, secret, now_sec)?
         {
-            let _ = stmt.run().await;
+            // Stateless HMAC challenge: atomically record as consumed in D1 to enforce single-use.
+            let res = db
+                .prepare(
+                    "INSERT OR IGNORE INTO auth_challenges (nonce, purpose, expires_at)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .bind(&[
+                    nonce.into(),
+                    expected_purpose.into(),
+                    (expires_at as f64).into(),
+                ])
+                .map_err(|e| e.to_string())?
+                .run()
+                .await
+                .map_err(|e| e.to_string())?;
+            let changes = res
+                .meta()
+                .ok()
+                .flatten()
+                .and_then(|m| m.changes)
+                .unwrap_or(0);
+            if changes == 0 {
+                return Err("challenge already consumed".into());
+            }
+            // Best-effort cleanup of expired consumed nonces (runs only after valid auth).
+            if let Ok(stmt) = db
+                .prepare("DELETE FROM auth_challenges WHERE expires_at <= ?1")
+                .bind(&[(now_sec as f64).into()])
+            {
+                let _ = stmt.run().await;
+            }
+            return Ok(());
         }
 
-        if row.expires_at <= now_sec {
-            return Err("challenge expired".into());
-        }
-        if row.purpose != expected_purpose {
-            return Err("challenge purpose mismatch".into());
+        // Legacy fallback for D1-stored challenges issued prior to stateless rollout.
+        // Single atomic DELETE avoids SELECT-then-DELETE replay races.
+        let res = db
+            .prepare(
+                "DELETE FROM auth_challenges
+                 WHERE nonce = ?1 AND purpose = ?2 AND expires_at > ?3",
+            )
+            .bind(&[
+                nonce.into(),
+                expected_purpose.into(),
+                (now_sec as f64).into(),
+            ])
+            .map_err(|e| e.to_string())?
+            .run()
+            .await
+            .map_err(|e| e.to_string())?;
+        let changes = res
+            .meta()
+            .ok()
+            .flatten()
+            .and_then(|m| m.changes)
+            .unwrap_or(0);
+        if changes == 0 {
+            return Err("challenge not found, expired, or already consumed".into());
         }
         Ok(())
     }
 
-    /// `GET /v1/auth/challenge?purpose=attest|exchange`
+    async fn advance_attest_sign_count(
+        db: &D1Database,
+        key_id: &str,
+        next_count: u32,
+        now_sec: u64,
+    ) -> std::result::Result<(), String> {
+        let res = db
+            .prepare(
+                "UPDATE app_attest_keys
+                 SET sign_count = ?1, last_used_at = ?2
+                 WHERE key_id = ?3 AND sign_count < ?1",
+            )
+            .bind(&[
+                (next_count as f64).into(),
+                (now_sec as f64).into(),
+                key_id.into(),
+            ])
+            .map_err(|e| e.to_string())?
+            .run()
+            .await
+            .map_err(|e| e.to_string())?;
+        let changes = res
+            .meta()
+            .ok()
+            .flatten()
+            .and_then(|m| m.changes)
+            .unwrap_or(0);
+        if changes == 0 {
+            return Err("App Attest assertion signCount replay detected".into());
+        }
+        Ok(())
+    }
+
+    /// `GET /v1/auth/challenge?purpose=attest|exchange|trial`
+    /// Mints a stateless HMAC-SHA256 signed challenge (zero D1 reads/writes).
     async fn handle_challenge(req: Request, ctx: RouteContext<()>) -> Result<Response> {
         let url = req.url()?;
         let purpose = url
@@ -259,23 +338,25 @@ mod worker_entry {
                 "purpose must be attest, exchange, or trial",
             );
         }
-        let db = ctx.env.d1("DB")?;
-        let now_sec = (now_ms() / 1000) as i64;
-        let expires_at = now_sec + 300; // 5 minutes
-        let nonce = generate_nonce();
-
-        // Best-effort cleanup of expired nonces.
-        if let Ok(stmt) = db
-            .prepare("DELETE FROM auth_challenges WHERE expires_at < ?1")
-            .bind(&[(now_sec as f64).into()])
+        let secret = match ctx.env.secret("SESSION_HMAC_SECRET") {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                return err_response(
+                    500,
+                    "misconfigured",
+                    "SESSION_HMAC_SECRET is not configured",
+                )
+            }
+        };
+        let now_sec = now_ms() / 1000;
+        let expires_at = now_sec + CHALLENGE_TTL_SECONDS;
+        let mut rand_bytes = [0u8; 16];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        let nonce = match mint_challenge_token(&purpose, expires_at, &rand_bytes, secret.as_bytes())
         {
-            let _ = stmt.run().await;
-        }
-
-        db.prepare("INSERT INTO auth_challenges (nonce, purpose, expires_at) VALUES (?1, ?2, ?3)")
-            .bind(&[nonce.clone().into(), purpose.clone().into(), (expires_at as f64).into()])?
-            .run()
-            .await?;
+            Ok(t) => t,
+            Err(e) => return err_response(500, "challenge_mint_failed", e),
+        };
 
         json_response(
             200,
@@ -296,9 +377,20 @@ mod worker_entry {
         let Some(app) = find_app_by_id(&body.app_id) else {
             return err_response(400, "unknown_app", "unknown app_id");
         };
-        let db = ctx.env.d1("DB")?;
-        let now_sec = (now_ms() / 1000) as i64;
-        if let Err(e) = consume_challenge(&db, &body.challenge, "attest", now_sec).await {
+        let secret = match ctx.env.secret("SESSION_HMAC_SECRET") {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                return err_response(
+                    500,
+                    "misconfigured",
+                    "SESSION_HMAC_SECRET is not configured",
+                )
+            }
+        };
+        let now_sec = now_ms() / 1000;
+        if let Err(e) =
+            verify_challenge_precheck(&body.challenge, "attest", secret.as_bytes(), now_sec)
+        {
             return err_response(401, "invalid_challenge", e);
         }
 
@@ -309,7 +401,7 @@ mod worker_entry {
             &body.challenge,
             &team_id,
             app.bundle_id,
-            now_sec,
+            now_sec as i64,
         )
         .await
         {
@@ -317,13 +409,21 @@ mod worker_entry {
             Err(e) => return err_response(401, "attestation_failed", e),
         };
 
+        // Only touch D1 after Apple hardware attestation cryptographically succeeds.
+        let db = ctx.env.d1("DB")?;
+        if let Err(e) =
+            consume_challenge(&db, &body.challenge, "attest", secret.as_bytes(), now_sec).await
+        {
+            return err_response(401, "invalid_challenge", e);
+        }
+
         let pub_hex = hex::encode(&parsed.public_key_uncompressed);
         db.prepare(
             "INSERT INTO app_attest_keys (key_id, bundle_id, environment, public_key_uncomp, sign_count, created_at, last_used_at)
              VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)
              ON CONFLICT(key_id) DO UPDATE SET
-               public_key_uncomp = excluded.public_key_uncomp,
-               last_used_at = excluded.last_used_at",
+               last_used_at = excluded.last_used_at
+             WHERE app_attest_keys.bundle_id = excluded.bundle_id",
         )
         .bind(&[
             body.key_id.clone().into(),
@@ -385,6 +485,17 @@ mod worker_entry {
             return err_response(403, "subscription_revoked", e);
         }
 
+        let secret = match ctx.env.secret("SESSION_HMAC_SECRET") {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                return err_response(
+                    500,
+                    "misconfigured",
+                    "SESSION_HMAC_SECRET is not configured",
+                )
+            }
+        };
+
         // 3. Verify Apple App Attest assertion (when provided or required by APP_ATTEST_MODE).
         let attest_mode = env_str(&ctx.env, "APP_ATTEST_MODE", "preferred");
         let team_id = env_str(&ctx.env, "APPLE_TEAM_ID", "2R74CQ6MD7");
@@ -396,12 +507,12 @@ mod worker_entry {
                 (&body.key_id, &body.challenge, &body.assertion)
             {
                 if let Err(e) =
-                    consume_challenge(&db, challenge, "exchange", now_sec as i64).await
+                    verify_challenge_precheck(challenge, "exchange", secret.as_bytes(), now_sec)
                 {
                     return err_response(401, "invalid_challenge", e);
                 }
                 let stored = db
-                    .prepare("SELECT bundle_id, public_key_uncomp, sign_count FROM app_attest_keys WHERE key_id = ?1")
+                    .prepare("SELECT bundle_id, environment, public_key_uncomp, sign_count FROM app_attest_keys WHERE key_id = ?1")
                     .bind(&[key_id.clone().into()])?
                     .first::<StoredAttestKey>(None)
                     .await?;
@@ -410,6 +521,13 @@ mod worker_entry {
                 };
                 if stored.bundle_id != app.bundle_id {
                     return err_response(403, "bundle_mismatch", "attest key bound to another app");
+                }
+                if entitlement.environment == "Production" && stored.environment != "production" {
+                    return err_response(
+                        403,
+                        "attest_env_mismatch",
+                        "development App Attest key cannot be used for Production entitlements",
+                    );
                 }
                 let pub_bytes = hex::decode(&stored.public_key_uncomp)
                     .map_err(|e| worker::Error::RustError(format!("bad stored pubkey: {e}")))?;
@@ -429,11 +547,14 @@ mod worker_entry {
                     Err(e) => return err_response(401, "assertion_failed", e),
                 };
 
-                let _ = db
-                    .prepare("UPDATE app_attest_keys SET sign_count = ?1, last_used_at = ?2 WHERE key_id = ?3")
-                    .bind(&[(next_count as f64).into(), (now_sec as f64).into(), key_id.clone().into()])?
-                    .run()
-                    .await;
+                if let Err(e) =
+                    consume_challenge(&db, challenge, "exchange", secret.as_bytes(), now_sec).await
+                {
+                    return err_response(401, "invalid_challenge", e);
+                }
+                if let Err(e) = advance_attest_sign_count(&db, key_id, next_count, now_sec).await {
+                    return err_response(401, "assertion_replay", e);
+                }
                 attested = true;
                 bound_key_id = Some(key_id.clone());
             } else if attest_mode == "strict" && entitlement.environment == "Production" {
@@ -446,16 +567,6 @@ mod worker_entry {
         }
 
         // 4. Mint short-lived HMAC-SHA256 session token (15 min TTL).
-        let secret = match ctx.env.secret("SESSION_HMAC_SECRET") {
-            Ok(s) => s.to_string(),
-            Err(_) => {
-                return err_response(
-                    500,
-                    "misconfigured",
-                    "SESSION_HMAC_SECRET is not configured",
-                )
-            }
-        };
         let claims = SessionClaims {
             app_id: app.app_id.to_string(),
             bundle_id: app.bundle_id.to_string(),
@@ -627,11 +738,17 @@ mod worker_entry {
         };
 
         if resp.status_code() < 200 || resp.status_code() >= 300 {
+            let status_code = resp.status_code();
             let detail = resp.text().await.unwrap_or_default();
+            console_error!(
+                "Upstream AI generate error (HTTP {}): {}",
+                status_code,
+                detail.chars().take(512).collect::<String>()
+            );
             return err_response(
                 502,
                 "upstream_error",
-                format!("Upstream AI error ({}): {}", resp.status_code(), detail),
+                format!("Upstream AI service temporarily unavailable (HTTP {status_code})"),
             );
         }
 
@@ -648,6 +765,12 @@ mod worker_entry {
     /// `POST /v1/ai/trial/status` — Queries the physical Apple device's 2-bit
     /// lifetime trial counter (0..3) from Apple DeviceCheck without consuming a try.
     async fn handle_trial_status(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        let client_ip = req
+            .headers()
+            .get("CF-Connecting-IP")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".into());
         let body: TrialStatusRequest = match req.json().await {
             Ok(b) => b,
             Err(e) => return err_response(400, "bad_json", format!("invalid JSON: {e}")),
@@ -655,8 +778,8 @@ mod worker_entry {
         if find_app_by_id(&body.app_id).is_none() {
             return err_response(400, "unknown_app", "unknown app_id");
         }
-        if body.device_token.trim().is_empty() {
-            return err_response(400, "missing_device_token", "device_token required");
+        if let Err(e) = validate_device_token_format(&body.device_token) {
+            return err_response(400, "invalid_device_token", e);
         }
         let Some(creds) = devicecheck_creds(&ctx.env) else {
             return err_response(
@@ -665,9 +788,17 @@ mod worker_entry {
                 "Apple DeviceCheck credentials are not configured on Worker",
             );
         };
+        let now = now_ms();
+        let db = ctx.env.d1("DB")?;
+        let status_ip_cap = env_u32(&ctx.env, "TRIAL_STATUS_IP_DAILY_CAP", 60);
+        if let Err((status, msg)) =
+            check_trial_status_ip_guard(&db, &client_ip, status_ip_cap, now / 1000).await
+        {
+            return err_response(status, "trial_rate_limited", msg);
+        }
         let allow_dev =
             env_str(&ctx.env, "ALLOW_DEV_DEVICECHECK", "true").eq_ignore_ascii_case("true");
-        match query_device_trial(&creds, &body.device_token, allow_dev, now_ms()).await {
+        match query_device_trial(&creds, &body.device_token, allow_dev, now).await {
             Ok((bits, _)) => json_response(200, &bits),
             Err((status, msg)) => err_response(status, "devicecheck_failed", msg),
         }
@@ -676,7 +807,7 @@ mod worker_entry {
     /// `POST /v1/ai/trial` — Executes 1 of the physical Apple device's 3 lifetime
     /// free AI trial generations, backed by Apple DeviceCheck 2-bit hardware state
     /// (survives app uninstall, reinstall, and factory reset) + optional App Attest
-    /// + D1 per-IP and global daily circuit breakers.
+    /// + D1 per-IP and global daily circuit breakers + atomic in-flight lock.
     async fn handle_trial_generate(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
         let client_ip = req
             .headers()
@@ -692,8 +823,8 @@ mod worker_entry {
         let Some(app) = find_app_by_id(&body.app_id) else {
             return err_response(400, "unknown_app", "unknown app_id");
         };
-        if body.device_token.trim().is_empty() {
-            return err_response(400, "missing_device_token", "device_token required");
+        if let Err(e) = validate_device_token_format(&body.device_token) {
+            return err_response(400, "invalid_device_token", e);
         }
         let Some(creds) = devicecheck_creds(&ctx.env) else {
             return err_response(
@@ -706,6 +837,8 @@ mod worker_entry {
         let now = now_ms();
         let now_sec = now / 1000;
         let db = ctx.env.d1("DB")?;
+        let token_hash = sha256_hex(body.device_token.trim().as_bytes());
+        let mut verified_key_id: Option<String> = None;
 
         // 1. Verify optional/required App Attest assertion to block non-genuine binaries.
         let attest_mode = env_str(&ctx.env, "APP_ATTEST_MODE", "preferred");
@@ -714,11 +847,23 @@ mod worker_entry {
             if let (Some(key_id), Some(challenge), Some(assertion)) =
                 (&body.key_id, &body.challenge, &body.assertion)
             {
-                if let Err(e) = consume_challenge(&db, challenge, "trial", now_sec as i64).await {
+                let secret = match ctx.env.secret("SESSION_HMAC_SECRET") {
+                    Ok(s) => s.to_string(),
+                    Err(_) => {
+                        return err_response(
+                            500,
+                            "misconfigured",
+                            "SESSION_HMAC_SECRET is not configured",
+                        )
+                    }
+                };
+                if let Err(e) =
+                    verify_challenge_precheck(challenge, "trial", secret.as_bytes(), now_sec)
+                {
                     return err_response(401, "invalid_challenge", e);
                 }
                 let stored = db
-                    .prepare("SELECT bundle_id, public_key_uncomp, sign_count FROM app_attest_keys WHERE key_id = ?1")
+                    .prepare("SELECT bundle_id, environment, public_key_uncomp, sign_count FROM app_attest_keys WHERE key_id = ?1")
                     .bind(&[key_id.clone().into()])?
                     .first::<StoredAttestKey>(None)
                     .await?;
@@ -730,7 +875,6 @@ mod worker_entry {
                 }
                 let pub_bytes = hex::decode(&stored.public_key_uncomp)
                     .map_err(|e| worker::Error::RustError(format!("bad stored pubkey: {e}")))?;
-                let token_hash = sha256_hex(body.device_token.trim().as_bytes());
                 let client_data = format!("{challenge}:{}:trial:{token_hash}", app.app_id);
                 let next_count = match verify_assertion(
                     assertion,
@@ -745,11 +889,15 @@ mod worker_entry {
                     Ok(c) => c,
                     Err(e) => return err_response(401, "assertion_failed", e),
                 };
-                let _ = db
-                    .prepare("UPDATE app_attest_keys SET sign_count = ?1, last_used_at = ?2 WHERE key_id = ?3")
-                    .bind(&[(next_count as f64).into(), (now_sec as f64).into(), key_id.clone().into()])?
-                    .run()
-                    .await;
+                if let Err(e) =
+                    consume_challenge(&db, challenge, "trial", secret.as_bytes(), now_sec).await
+                {
+                    return err_response(401, "invalid_challenge", e);
+                }
+                if let Err(e) = advance_attest_sign_count(&db, key_id, next_count, now_sec).await {
+                    return err_response(401, "assertion_replay", e);
+                }
+                verified_key_id = Some(key_id.clone());
             } else if attest_mode == "strict" {
                 return err_response(
                     401,
@@ -779,42 +927,66 @@ mod worker_entry {
             };
         upstream_payload.max_tokens = upstream_payload.max_tokens.min(3072);
 
-        // 3. Query Apple DeviceCheck 2-bit state on Apple's servers.
+        // 3. Acquire short-lived atomic in-flight lock to prevent concurrent TOCTOU bypass
+        //    across Apple DeviceCheck query_two_bits -> update_two_bits.
+        let tok_lock = format!("tok:{token_hash}");
+        if let Err((status, msg)) = acquire_trial_inflight_lock(&db, &tok_lock, 15, now_sec).await {
+            return err_response(status, "trial_in_progress", msg);
+        }
+        let key_lock = verified_key_id.as_ref().map(|k| format!("key:{k}"));
+        if let Some(kl) = &key_lock {
+            if let Err((status, msg)) = acquire_trial_inflight_lock(&db, kl, 15, now_sec).await {
+                release_trial_inflight_lock(&db, &tok_lock, now_sec).await;
+                return err_response(status, "trial_in_progress", msg);
+            }
+        }
+
+        // 4. Query Apple DeviceCheck 2-bit state, enforce D1 guards, and update 2-bit counter
+        //    atomically while holding the in-flight lock.
         let allow_dev =
             env_str(&ctx.env, "ALLOW_DEV_DEVICECHECK", "true").eq_ignore_ascii_case("true");
-        let (current_bits, dc_base) =
-            match query_device_trial(&creds, &body.device_token, allow_dev, now).await {
-                Ok(v) => v,
-                Err((status, msg)) => return err_response(status, "devicecheck_failed", msg),
-            };
-        let Some(next_bits) = current_bits.next_after_use() else {
-            return err_response(
-                402,
-                "trial_exhausted",
-                format!(
-                    "All {LIFETIME_FREE_TRIAL_LIMIT} lifetime free AI trials on this device have been used. Subscribe to AI Membership for 50 requests/day."
-                ),
-            );
-        };
-
-        // 4. Enforce global daily free-trial cost cap & per-IP daily trial cap in D1.
         let global_trial_cap = env_u32(&ctx.env, "GLOBAL_DAILY_TRIAL_CAP", 300);
         let ip_trial_cap = env_u32(&ctx.env, "TRIAL_IP_DAILY_CAP", 10);
-        if let Err((status, msg)) =
+
+        let trial_step_result: std::result::Result<
+            crate::device_check::DeviceTrialBits,
+            (u16, &'static str, String),
+        > = async {
+            let (current_bits, dc_base) =
+                query_device_trial(&creds, &body.device_token, allow_dev, now)
+                    .await
+                    .map_err(|(s, m)| (s, "devicecheck_failed", m))?;
+            let Some(next_bits) = current_bits.next_after_use() else {
+                return Err((
+                    402,
+                    "trial_exhausted",
+                    format!(
+                        "All {LIFETIME_FREE_TRIAL_LIMIT} lifetime free AI trials on this device have been used. Subscribe to AI Membership for 50 requests/day."
+                    ),
+                ));
+            };
             check_and_consume_trial_guards(&db, &client_ip, global_trial_cap, ip_trial_cap, now_sec)
                 .await
-        {
-            return err_response(status, "trial_rate_limited", msg);
+                .map_err(|(s, m)| (s, "trial_rate_limited", m))?;
+            update_device_trial(&creds, dc_base, &body.device_token, next_bits, now_ms())
+                .await
+                .map_err(|(s, m)| (s, "devicecheck_update_failed", m))?;
+            Ok(next_bits)
         }
+        .await;
 
-        // 5. Atomically increment Apple DeviceCheck 2-bit counter BEFORE calling upstream LLM.
-        if let Err((status, msg)) =
-            update_device_trial(&creds, dc_base, &body.device_token, next_bits, now_ms()).await
-        {
-            return err_response(status, "devicecheck_update_failed", msg);
+        // Release in-flight locks immediately after Apple's 2-bit state is updated (or on error).
+        if let Some(kl) = &key_lock {
+            release_trial_inflight_lock(&db, kl, now_sec).await;
         }
+        release_trial_inflight_lock(&db, &tok_lock, now_sec).await;
 
-        // 6. Forward to DeepSeek chat model.
+        let next_bits = match trial_step_result {
+            Ok(b) => b,
+            Err((status, code, msg)) => return err_response(status, code, msg),
+        };
+
+        // 5. Forward to DeepSeek chat model.
         let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
             Ok(s) => s.to_string(),
             Err(_) => {
@@ -831,11 +1003,17 @@ mod worker_entry {
             Err(e) => return err_response(502, "upstream_failed", e),
         };
         if resp.status_code() < 200 || resp.status_code() >= 300 {
+            let status_code = resp.status_code();
             let detail = resp.text().await.unwrap_or_default();
+            console_error!(
+                "Upstream AI trial error (HTTP {}): {}",
+                status_code,
+                detail.chars().take(512).collect::<String>()
+            );
             return err_response(
                 502,
                 "upstream_error",
-                format!("Upstream AI error ({}): {}", resp.status_code(), detail),
+                format!("Upstream AI service temporarily unavailable (HTTP {status_code})"),
             );
         }
 
