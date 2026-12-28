@@ -32,6 +32,8 @@ pub struct HistoryTurn {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GenerateOptions {
     #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
     pub style: Option<String>,
     #[serde(default)]
     pub width: Option<u32>,
@@ -97,7 +99,7 @@ pub fn build_upstream_payload(
         app.max_output_tokens
     };
 
-    let mut sys = String::from(app.system_prompt);
+    let mut sys = String::from(app.system_prompt_for_domain(req.options.domain.as_deref()));
     sys.push_str("\nTask mode: ");
     sys.push_str(match req.task {
         AiTaskKind::Generate => "create a brand-new design from scratch",
@@ -189,6 +191,7 @@ mod tests {
                 },
             ],
             options: GenerateOptions {
+                domain: None,
                 style: Some("flat vector".into()),
                 width: Some(512),
                 height: Some(512),
@@ -221,5 +224,43 @@ mod tests {
         assert!(
             build_upstream_payload(svg, &req, "deepseek-chat", "deepseek-reasoner", false).is_err()
         );
+    }
+
+    #[test]
+    fn cad2d_app_switches_between_2d_and_3d_prompts_under_shared_bundle() {
+        let cad = find_app_by_id("cad2d").unwrap();
+        assert_eq!(cad.bundle_id, "cloud.iothub.dwgviewereditor");
+        let req2d = GenerateRequest {
+            task: AiTaskKind::Generate,
+            prompt: "Draw a 120mm flange".into(),
+            context: None,
+            history: vec![],
+            options: GenerateOptions {
+                domain: Some("cad2d".into()),
+                ..GenerateOptions::default()
+            },
+            stream: false,
+        };
+        let (p2d, _) =
+            build_upstream_payload(cad, &req2d, "deepseek-chat", "deepseek-reasoner", false)
+                .unwrap();
+        assert!(p2d.messages[0].content.contains("2D CAD JSON Schema"));
+
+        let req3d = GenerateRequest {
+            task: AiTaskKind::Generate,
+            prompt: "Model a flanged bearing block".into(),
+            context: None,
+            history: vec![],
+            options: GenerateOptions {
+                domain: Some("cad3d".into()),
+                ..GenerateOptions::default()
+            },
+            stream: false,
+        };
+        let (p3d, _) =
+            build_upstream_payload(cad, &req3d, "deepseek-chat", "deepseek-reasoner", false)
+                .unwrap();
+        assert!(p3d.messages[0].content.contains("pure-Dart OpenSCAD"));
+        assert!(p3d.messages[0].content.contains("```scad"));
     }
 }
