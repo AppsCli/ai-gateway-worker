@@ -3,6 +3,7 @@ pub mod apple_jws;
 pub mod apple_server_api;
 pub mod apps;
 pub mod crypto;
+pub mod device_check;
 pub mod quota;
 pub mod session;
 pub mod upstream;
@@ -16,7 +17,12 @@ mod worker_entry {
     use crate::apple_jws::verify_storekit_jws;
     use crate::apple_server_api::wasm::{verify_not_revoked, AppleServerApiCredentials};
     use crate::apps::{find_app_by_id, APP_REGISTRY};
-    use crate::crypto::b64url_encode;
+    use crate::crypto::{b64url_encode, sha256_hex};
+    use crate::device_check::wasm::{
+        check_and_consume_trial_guards, query_device_trial, update_device_trial,
+        DeviceCheckCredentials,
+    };
+    use crate::device_check::LIFETIME_FREE_TRIAL_LIMIT;
     use crate::quota::wasm::{check_and_consume, peek_quota};
     use crate::quota::QuotaPolicy;
     use crate::session::{
@@ -46,6 +52,26 @@ mod worker_entry {
         challenge: Option<String>,
         #[serde(default)]
         assertion: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct TrialStatusRequest {
+        app_id: String,
+        device_token: String,
+    }
+
+    #[derive(Deserialize)]
+    struct TrialGenerateRequest {
+        app_id: String,
+        device_token: String,
+        #[serde(default)]
+        key_id: Option<String>,
+        #[serde(default)]
+        challenge: Option<String>,
+        #[serde(default)]
+        assertion: Option<String>,
+        #[serde(flatten)]
+        generate: GenerateRequest,
     }
 
     #[derive(Deserialize)]
@@ -87,6 +113,8 @@ mod worker_entry {
             .post_async("/v1/auth/exchange", handle_exchange)
             .get_async("/v1/ai/quota", handle_quota)
             .post_async("/v1/ai/generate", handle_generate)
+            .post_async("/v1/ai/trial/status", handle_trial_status)
+            .post_async("/v1/ai/trial", handle_trial_generate)
             .run(req, env)
             .await
     }
@@ -138,6 +166,23 @@ mod worker_entry {
         Some(AppleServerApiCredentials {
             key_id: key_id.trim().to_string(),
             issuer_id: issuer_id.trim().to_string(),
+            private_key_pem,
+        })
+    }
+
+    fn devicecheck_creds(env: &Env) -> Option<DeviceCheckCredentials> {
+        let team_id = env_str(env, "APPLE_TEAM_ID", "2R74CQ6MD7");
+        let key_id = env.secret("APPLE_DEVICECHECK_KEY_ID").ok()?.to_string();
+        let private_key_pem = env
+            .secret("APPLE_DEVICECHECK_PRIVATE_KEY_PEM")
+            .ok()?
+            .to_string();
+        if key_id.trim().is_empty() || private_key_pem.trim().is_empty() {
+            return None;
+        }
+        Some(DeviceCheckCredentials {
+            team_id: team_id.trim().to_string(),
+            key_id: key_id.trim().to_string(),
             private_key_pem,
         })
     }
@@ -207,8 +252,12 @@ mod worker_entry {
             .find(|(k, _)| k == "purpose")
             .map(|(_, v)| v.to_string())
             .unwrap_or_else(default_purpose);
-        if purpose != "attest" && purpose != "exchange" {
-            return err_response(400, "invalid_purpose", "purpose must be attest or exchange");
+        if purpose != "attest" && purpose != "exchange" && purpose != "trial" {
+            return err_response(
+                400,
+                "invalid_purpose",
+                "purpose must be attest, exchange, or trial",
+            );
         }
         let db = ctx.env.d1("DB")?;
         let now_sec = (now_ms() / 1000) as i64;
@@ -592,6 +641,208 @@ mod worker_entry {
         let _ = headers.set("X-AI-Quota-Used", &quota.used_today.to_string());
         let _ = headers.set("X-AI-Quota-Remaining", &quota.remaining_today.to_string());
         let _ = headers.set("X-AI-Quota-Day", &quota.utc_day);
+        let _ = headers.set("Cache-Control", "no-store");
+        Ok(resp)
+    }
+
+    /// `POST /v1/ai/trial/status` — Queries the physical Apple device's 2-bit
+    /// lifetime trial counter (0..3) from Apple DeviceCheck without consuming a try.
+    async fn handle_trial_status(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        let body: TrialStatusRequest = match req.json().await {
+            Ok(b) => b,
+            Err(e) => return err_response(400, "bad_json", format!("invalid JSON: {e}")),
+        };
+        if find_app_by_id(&body.app_id).is_none() {
+            return err_response(400, "unknown_app", "unknown app_id");
+        }
+        if body.device_token.trim().is_empty() {
+            return err_response(400, "missing_device_token", "device_token required");
+        }
+        let Some(creds) = devicecheck_creds(&ctx.env) else {
+            return err_response(
+                503,
+                "trial_unavailable",
+                "Apple DeviceCheck credentials are not configured on Worker",
+            );
+        };
+        let allow_dev =
+            env_str(&ctx.env, "ALLOW_DEV_DEVICECHECK", "true").eq_ignore_ascii_case("true");
+        match query_device_trial(&creds, &body.device_token, allow_dev, now_ms()).await {
+            Ok((bits, _)) => json_response(200, &bits),
+            Err((status, msg)) => err_response(status, "devicecheck_failed", msg),
+        }
+    }
+
+    /// `POST /v1/ai/trial` — Executes 1 of the physical Apple device's 3 lifetime
+    /// free AI trial generations, backed by Apple DeviceCheck 2-bit hardware state
+    /// (survives app uninstall, reinstall, and factory reset) + optional App Attest
+    /// + D1 per-IP and global daily circuit breakers.
+    async fn handle_trial_generate(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        let client_ip = req
+            .headers()
+            .get("CF-Connecting-IP")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".into());
+
+        let body: TrialGenerateRequest = match req.json().await {
+            Ok(b) => b,
+            Err(e) => return err_response(400, "bad_json", format!("invalid JSON: {e}")),
+        };
+        let Some(app) = find_app_by_id(&body.app_id) else {
+            return err_response(400, "unknown_app", "unknown app_id");
+        };
+        if body.device_token.trim().is_empty() {
+            return err_response(400, "missing_device_token", "device_token required");
+        }
+        let Some(creds) = devicecheck_creds(&ctx.env) else {
+            return err_response(
+                503,
+                "trial_unavailable",
+                "Apple DeviceCheck credentials are not configured on Worker",
+            );
+        };
+
+        let now = now_ms();
+        let now_sec = now / 1000;
+        let db = ctx.env.d1("DB")?;
+
+        // 1. Verify optional/required App Attest assertion to block non-genuine binaries.
+        let attest_mode = env_str(&ctx.env, "APP_ATTEST_MODE", "preferred");
+        let team_id = env_str(&ctx.env, "APPLE_TEAM_ID", "2R74CQ6MD7");
+        if attest_mode != "off" {
+            if let (Some(key_id), Some(challenge), Some(assertion)) =
+                (&body.key_id, &body.challenge, &body.assertion)
+            {
+                if let Err(e) = consume_challenge(&db, challenge, "trial", now_sec as i64).await {
+                    return err_response(401, "invalid_challenge", e);
+                }
+                let stored = db
+                    .prepare("SELECT bundle_id, public_key_uncomp, sign_count FROM app_attest_keys WHERE key_id = ?1")
+                    .bind(&[key_id.clone().into()])?
+                    .first::<StoredAttestKey>(None)
+                    .await?;
+                let Some(stored) = stored else {
+                    return err_response(401, "unknown_attest_key", "key_id must be attested first");
+                };
+                if stored.bundle_id != app.bundle_id {
+                    return err_response(403, "bundle_mismatch", "attest key bound to another app");
+                }
+                let pub_bytes = hex::decode(&stored.public_key_uncomp)
+                    .map_err(|e| worker::Error::RustError(format!("bad stored pubkey: {e}")))?;
+                let token_hash = sha256_hex(body.device_token.trim().as_bytes());
+                let client_data = format!("{challenge}:{}:trial:{token_hash}", app.app_id);
+                let next_count = match verify_assertion(
+                    assertion,
+                    client_data.as_bytes(),
+                    &pub_bytes,
+                    stored.sign_count.max(0) as u32,
+                    &team_id,
+                    app.bundle_id,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(e) => return err_response(401, "assertion_failed", e),
+                };
+                let _ = db
+                    .prepare("UPDATE app_attest_keys SET sign_count = ?1, last_used_at = ?2 WHERE key_id = ?3")
+                    .bind(&[(next_count as f64).into(), (now_sec as f64).into(), key_id.clone().into()])?
+                    .run()
+                    .await;
+            } else if attest_mode == "strict" {
+                return err_response(
+                    401,
+                    "attestation_required",
+                    "Apple App Attest assertion is required for free trials in strict mode",
+                );
+            }
+        }
+
+        // 2. Validate & tightly cap trial input (prompt <= 1000 chars, context <= 16KB, chat model only).
+        let mut trial_gen = body.generate.clone();
+        trial_gen.history.clear();
+        trial_gen.options.prefer_reasoner = false;
+        if trial_gen.prompt.trim().chars().count() > 1000 {
+            return err_response(400, "prompt_too_long", "free trial prompt max 1000 chars");
+        }
+        if let Some(ctx_str) = &trial_gen.context {
+            if ctx_str.len() > 16 * 1024 {
+                return err_response(400, "context_too_large", "free trial context max 16 KB");
+            }
+        }
+        let chat_model = env_str(&ctx.env, "DEEPSEEK_CHAT_MODEL", "deepseek-chat");
+        let (mut upstream_payload, _) =
+            match build_upstream_payload(app, &trial_gen, &chat_model, &chat_model, true) {
+                Ok(v) => v,
+                Err(e) => return err_response(400, "invalid_request", e),
+            };
+        upstream_payload.max_tokens = upstream_payload.max_tokens.min(3072);
+
+        // 3. Query Apple DeviceCheck 2-bit state on Apple's servers.
+        let allow_dev =
+            env_str(&ctx.env, "ALLOW_DEV_DEVICECHECK", "true").eq_ignore_ascii_case("true");
+        let (current_bits, dc_base) =
+            match query_device_trial(&creds, &body.device_token, allow_dev, now).await {
+                Ok(v) => v,
+                Err((status, msg)) => return err_response(status, "devicecheck_failed", msg),
+            };
+        let Some(next_bits) = current_bits.next_after_use() else {
+            return err_response(
+                402,
+                "trial_exhausted",
+                format!(
+                    "All {LIFETIME_FREE_TRIAL_LIMIT} lifetime free AI trials on this device have been used. Subscribe to AI Membership for 50 requests/day."
+                ),
+            );
+        };
+
+        // 4. Enforce global daily free-trial cost cap & per-IP daily trial cap in D1.
+        let global_trial_cap = env_u32(&ctx.env, "GLOBAL_DAILY_TRIAL_CAP", 300);
+        let ip_trial_cap = env_u32(&ctx.env, "TRIAL_IP_DAILY_CAP", 10);
+        if let Err((status, msg)) =
+            check_and_consume_trial_guards(&db, &client_ip, global_trial_cap, ip_trial_cap, now_sec)
+                .await
+        {
+            return err_response(status, "trial_rate_limited", msg);
+        }
+
+        // 5. Atomically increment Apple DeviceCheck 2-bit counter BEFORE calling upstream LLM.
+        if let Err((status, msg)) =
+            update_device_trial(&creds, dc_base, &body.device_token, next_bits, now_ms()).await
+        {
+            return err_response(status, "devicecheck_update_failed", msg);
+        }
+
+        // 6. Forward to DeepSeek chat model.
+        let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                return err_response(500, "misconfigured", "DEEPSEEK_API_KEY is not configured")
+            }
+        };
+        let base_url = env_str(&ctx.env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com");
+        let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let payload_json = serde_json::to_string(&upstream_payload)
+            .map_err(|e| worker::Error::RustError(e.to_string()))?;
+
+        let mut resp = match post_upstream(&endpoint, &deepseek_key, &payload_json).await {
+            Ok(r) => r,
+            Err(e) => return err_response(502, "upstream_failed", e),
+        };
+        if resp.status_code() < 200 || resp.status_code() >= 300 {
+            let detail = resp.text().await.unwrap_or_default();
+            return err_response(
+                502,
+                "upstream_error",
+                format!("Upstream AI error ({}): {}", resp.status_code(), detail),
+            );
+        }
+
+        let headers = resp.headers_mut();
+        let _ = headers.set("X-AI-Trial-Limit", &next_bits.limit.to_string());
+        let _ = headers.set("X-AI-Trial-Used", &next_bits.used.to_string());
+        let _ = headers.set("X-AI-Trial-Remaining", &next_bits.remaining.to_string());
         let _ = headers.set("Cache-Control", "no-store");
         Ok(resp)
     }

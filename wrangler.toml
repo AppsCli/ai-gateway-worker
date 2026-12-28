@@ -38,8 +38,13 @@ DAILY_QUOTA_UNATTESTED_PROD = "25"
 # Burst protection per subscription (requests per minute)
 RPM_LIMIT_PER_SUB = "6"
 
-# Global daily token hard cap (circuit breaker across all users)
+# Global daily token hard cap (circuit breaker across all paid users)
 GLOBAL_DAILY_TOKEN_CAP = "20000000"
+
+# Lifetime 3-try free trial guards (Apple DeviceCheck 2-bit hardware state)
+ALLOW_DEV_DEVICECHECK = "true"
+GLOBAL_DAILY_TRIAL_CAP = "300"
+TRIAL_IP_DAILY_CAP = "10"
 
 # Default upstream provider settings (API keys are stored as Cloudflare Secrets)
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"

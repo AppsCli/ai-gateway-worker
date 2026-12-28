@@ -67,6 +67,21 @@ sub_hash = SHA256(app_id + ":" + originalTransactionId)
 - **Sandbox 审核保护**：苹果审核员使用 Sandbox 账号测正式包时，Worker 放行 `environment == "Sandbox"`，但自动限制为 **15 次/天**、强制 `deepseek-chat` 与 `max_tokens <= 4096`，既确保过审又防止刷沙盒。
 - **旧版 macOS (< 14) / 模拟器降级**：默认 `APP_ATTEST_MODE = "preferred"`，未携带 App Attest 断言的正式订阅自动限制为 `DAILY_QUOTA_UNATTESTED_PROD = 25` 次/天（待全量设备支持后可在 `wrangler.toml` 一键切为 `"strict"`）。
 
+### 2.4 每台物理设备终身 3 次免费体验（Apple DeviceCheck 2-bit 硬件防薅）
+
+为了让未订阅用户在绑卡之前就能体验内置 AI，同时彻底防止“卸载重装无限白嫖”和脚本刷量，Worker 实现了基于 **Apple DeviceCheck 2-bit 硬件位**的终身 3 次体验机制：
+
+- **2-bit 状态编码**（存在苹果服务器，绑定物理设备，**卸载重装甚至恢复出厂设置都不会清零**）：
+  - `(bit1=0, bit0=0)` → 已用 0 次，剩余 **3 次**
+  - `(bit1=0, bit0=1)` → 已用 1 次，剩余 **2 次**
+  - `(bit1=1, bit0=0)` → 已用 2 次，剩余 **1 次**
+  - `(bit1=1, bit0=1)` → 已用 3 次，剩余 **0 次**（永久用完，返回 `402 trial_exhausted`，客户端弹出 AI 会员订阅页）
+- **四重防刷叠加**：
+  1. Apple DeviceCheck 2-bit 硬件位先扣减再转发上游（并发请求无法双花）；
+  2. 叠加 App Attest 断言校验，阻断非正版包/脱机脚本；
+  3. 免费试用严格锁定低成本模型（`deepseek-chat`）、`max_tokens <= 3072`、单轮 Prompt ≤ 1000 字、上下文 ≤ 16KB（单次成本约 \$0.002）；
+  4. D1 叠加 `GLOBAL_DAILY_TRIAL_CAP = 300`（全站单日总成本硬封顶 < \$0.8/天）与 `TRIAL_IP_DAILY_CAP = 10`（防局域网机房群控）。
+
 ---
 
 ## 3. 防滥用与成本兜底核算

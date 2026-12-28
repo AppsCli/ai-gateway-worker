@@ -80,6 +80,21 @@
 
 ---
 
+## 三（续）、生成 Apple DeviceCheck 密钥（用于每台物理设备终身 3 次免费体验）
+
+> 注意：**DeviceCheck 密钥在 Apple Developer Portal 生成**（与上面的 App Store Connect IAP 密钥不同），同样是团队级通用密钥，创建一次即可服务全部 6 个应用！
+
+1. 登录 [Apple Developer Portal](https://developer.apple.com/account/resources/authkeys/list) → **Certificates, Identifiers & Profiles → Keys**。
+2. 点击 `+` 创建新密钥：
+   - Key Name：`AppsCli DeviceCheck`
+   - 勾选 **DeviceCheck** → Continue → Register。
+3. 记录以下 2 项信息并填入 GitHub Secrets：
+   - **Key ID**（10 位字符） → 填入 `APPLE_DEVICECHECK_KEY_ID`
+   - 点击 **Download** 获得 `AuthKey_XXXXXXXXXX.p8` → 将文件完整内容填入 `APPLE_DEVICECHECK_PRIVATE_KEY_PEM`
+   - （JWT 中的 `iss` 会自动读取 `wrangler.toml` 中的 `APPLE_TEAM_ID = "2R74CQ6MD7"`）
+
+---
+
 ## 四、Xcode 权限检查（In-App Purchase & App Attest）
 
 1. 在 Xcode 中打开 `ios/Runner.xcworkspace` 和 `macos/Runner.xcworkspace`：

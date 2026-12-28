@@ -73,6 +73,8 @@ jobs:
           APPLE_IAP_KEY_ID: ${{ secrets.APPLE_IAP_KEY_ID }}
           APPLE_IAP_ISSUER_ID: ${{ secrets.APPLE_IAP_ISSUER_ID }}
           APPLE_IAP_PRIVATE_KEY_PEM: ${{ secrets.APPLE_IAP_PRIVATE_KEY_PEM }}
+          APPLE_DEVICECHECK_KEY_ID: ${{ secrets.APPLE_DEVICECHECK_KEY_ID }}
+          APPLE_DEVICECHECK_PRIVATE_KEY_PEM: ${{ secrets.APPLE_DEVICECHECK_PRIVATE_KEY_PEM }}
           FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
         run: |
           put_secret() {
@@ -87,4 +89,6 @@ jobs:
           put_secret "APPLE_IAP_KEY_ID" "$APPLE_IAP_KEY_ID"
           put_secret "APPLE_IAP_ISSUER_ID" "$APPLE_IAP_ISSUER_ID"
           put_secret "APPLE_IAP_PRIVATE_KEY_PEM" "$APPLE_IAP_PRIVATE_KEY_PEM"
+          put_secret "APPLE_DEVICECHECK_KEY_ID" "$APPLE_DEVICECHECK_KEY_ID"
+          put_secret "APPLE_DEVICECHECK_PRIVATE_KEY_PEM" "$APPLE_DEVICECHECK_PRIVATE_KEY_PEM"
           put_secret "FALLBACK_API_KEY" "$FALLBACK_API_KEY"

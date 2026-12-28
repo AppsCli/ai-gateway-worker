@@ -34,6 +34,8 @@
 | `APPLE_IAP_KEY_ID` | **推荐必填** | App Store Connect → 用户和访问 → 整合 → App 内购买项目 → 创建密钥后得到的 10 位 **Key ID**（用于防退款白嫖） |
 | `APPLE_IAP_ISSUER_ID` | **推荐必填** | 同页面顶部显示的 **Issuer ID**（UUID 格式） |
 | `APPLE_IAP_PRIVATE_KEY_PEM` | **推荐必填** | 下载的 `SubscriptionKey_XXXXXXXXXX.p8` 文件**完整内容**（包含 `-----BEGIN PRIVATE KEY-----` 与 `-----END PRIVATE KEY-----`） |
+| `APPLE_DEVICECHECK_KEY_ID` | **免费试用必填** | Apple Developer Portal → Keys → 创建勾选 **DeviceCheck** 的密钥后得到的 10 位 **Key ID**（用于每台物理设备终身 3 次免费试用） |
+| `APPLE_DEVICECHECK_PRIVATE_KEY_PEM` | **免费试用必填** | 上述 DeviceCheck 密钥下载的 `AuthKey_XXXXXXXXXX.p8` 文件**完整内容**（与 `APPLE_IAP_*` 不是同一个密钥） |
 | `FALLBACK_API_KEY` | 可选 | 备用 OpenAI 兼容上游 API Key（配合 `wrangler.toml` 中的 `FALLBACK_BASE_URL` / `FALLBACK_MODEL`，主通道 5xx/429 时自动故障转移） |
 
 > 填完 `APPLE_IAP_*` 三个密钥后，建议把 `wrangler.toml` 中的 `APPLE_SERVER_API_REQUIRED` 改为 `"true"`，确保每次退款复核强生效。
@@ -50,6 +52,8 @@
 | `/v1/auth/exchange` | `POST` | 提交 StoreKit 2 `jwsRepresentation`（+ App Attest 断言）→ 验签 `Apple Root CA - G3` + 复核 Apple Server API 退款状态 → 返回 15 分钟短效 Bearer Token 及今日剩余共享额度 |
 | `/v1/ai/quota` | `GET` | 查询当前订阅今日剩余共享额度（不扣次数） |
 | `/v1/ai/generate` | `POST` | 受限任务生成接口（`task`: `generate`/`edit`/`repair`，支持 SSE 流式返回），响应头携带 `X-AI-Quota-Limit` / `X-AI-Quota-Used` / `X-AI-Quota-Remaining` |
+| `/v1/ai/trial/status` | `POST` | 查询当前 Apple 物理设备 DeviceCheck 2-bit 终身免费试用剩余次数（0~3，不扣次数） |
+| `/v1/ai/trial` | `POST` | 执行 1 次终身免费试用（共 3 次，基于 Apple DeviceCheck 2-bit 硬件位防卸载重装 + App Attest + 每日全站/单 IP 熔断），响应头携带 `X-AI-Trial-Limit` / `X-AI-Trial-Used` / `X-AI-Trial-Remaining` |
 
 ---
 
