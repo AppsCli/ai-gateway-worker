@@ -76,6 +76,8 @@ jobs:
           APPLE_DEVICECHECK_KEY_ID: ${{ secrets.APPLE_DEVICECHECK_KEY_ID }}
           APPLE_DEVICECHECK_PRIVATE_KEY_PEM: ${{ secrets.APPLE_DEVICECHECK_PRIVATE_KEY_PEM }}
           FALLBACK_API_KEY: ${{ secrets.FALLBACK_API_KEY }}
+          CAD2D_API_KEY: ${{ secrets.CAD2D_API_KEY }}
+          CAD3D_API_KEY: ${{ secrets.CAD3D_API_KEY }}
         run: |
           put_secret() {
             local name="$1"
@@ -92,3 +94,5 @@ jobs:
           put_secret "APPLE_DEVICECHECK_KEY_ID" "$APPLE_DEVICECHECK_KEY_ID"
           put_secret "APPLE_DEVICECHECK_PRIVATE_KEY_PEM" "$APPLE_DEVICECHECK_PRIVATE_KEY_PEM"
           put_secret "FALLBACK_API_KEY" "$FALLBACK_API_KEY"
+          put_secret "CAD2D_API_KEY" "$CAD2D_API_KEY"
+          put_secret "CAD3D_API_KEY" "$CAD3D_API_KEY"

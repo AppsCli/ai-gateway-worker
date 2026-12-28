@@ -56,3 +56,16 @@ DEEPSEEK_CHAT_MODEL = "deepseek-chat"
 DEEPSEEK_REASONER_MODEL = "deepseek-reasoner"
 FALLBACK_BASE_URL = ""
 FALLBACK_MODEL = ""
+
+# Optional independent CAD 2D vs CAD 3D upstream routing overrides.
+# Leave empty so 2D and 3D currently share the exact same default DEEPSEEK_* model.
+# Later, set CAD3D_MODEL (and optionally CAD3D_BASE_URL + secret CAD3D_API_KEY)
+# to upgrade 3D CAD to a stronger model for ALL existing iOS/macOS clients
+# without requiring any app update — while 2D and 3D still share one membership,
+# 50/day quota, and 3-try lifetime DeviceCheck counter.
+CAD2D_BASE_URL = ""
+CAD2D_MODEL = ""
+CAD2D_TRIAL_MODEL = ""
+CAD3D_BASE_URL = ""
+CAD3D_MODEL = ""
+CAD3D_TRIAL_MODEL = ""

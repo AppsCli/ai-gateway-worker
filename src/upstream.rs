@@ -2,7 +2,166 @@ use serde::{Deserialize, Serialize};
 
 use crate::apps::{AiTaskKind, AppSpec, ModelTier};
 
-/// Structured client request to `POST /v1/ai/generate`.
+/// Normalized CAD sub-domain for CAD Viewer Editor (`cloud.iothub.dwgviewereditor`),
+/// where 2D drafting and 3D parametric modeling share the SAME Apple AI Membership,
+/// SAME 50/day quota, and SAME 3-try DeviceCheck counter, while still allowing
+/// independent upstream model/provider routing server-side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadDomain {
+    Cad2d,
+    Cad3d,
+}
+
+impl CadDomain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cad2d => "cad2d",
+            Self::Cad3d => "cad3d",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("cad3d") | Some("3d") => Self::Cad3d,
+            _ => Self::Cad2d,
+        }
+    }
+}
+
+/// Server-side upstream provider & model overrides read from Worker env/secrets.
+///
+/// When `cad2d_*` and `cad3d_*` are left empty (the current default), both 2D
+/// and 3D CAD use the exact same default DeepSeek provider and model. Setting
+/// `CAD3D_MODEL` / `CAD3D_BASE_URL` / `CAD3D_API_KEY` (or `CAD2D_*`) in the
+/// future immediately routes existing iOS/macOS clients to different models
+/// without requiring any client app update.
+#[derive(Debug, Clone)]
+pub struct UpstreamRouteConfig {
+    pub default_base_url: String,
+    pub default_api_key: String,
+    pub default_chat_model: String,
+    pub default_reasoner_model: String,
+    pub cad2d_base_url: Option<String>,
+    pub cad2d_api_key: Option<String>,
+    pub cad2d_model: Option<String>,
+    pub cad2d_trial_model: Option<String>,
+    pub cad3d_base_url: Option<String>,
+    pub cad3d_api_key: Option<String>,
+    pub cad3d_model: Option<String>,
+    pub cad3d_trial_model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUpstreamTarget {
+    pub base_url: String,
+    pub api_key: String,
+    pub chat_model: String,
+    pub reasoner_model: String,
+    pub cad_domain: Option<CadDomain>,
+}
+
+fn non_empty(opt: &Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Resolves the upstream base URL, API key, and model names for `(app, req)`.
+/// Clients can NEVER specify arbitrary model names; only the server's Worker
+/// configuration controls which model serves 2D vs 3D CAD.
+pub fn resolve_upstream_target(
+    app: &AppSpec,
+    req: &GenerateRequest,
+    cfg: &UpstreamRouteConfig,
+    is_trial: bool,
+) -> ResolvedUpstreamTarget {
+    let cad_domain = match app.app_id {
+        "cad2d" => Some(CadDomain::parse(req.options.domain.as_deref())),
+        "cad3d" => Some(CadDomain::Cad3d),
+        _ => None,
+    };
+
+    match cad_domain {
+        Some(CadDomain::Cad2d) => {
+            let base_url = non_empty(&cfg.cad2d_base_url)
+                .unwrap_or_else(|| cfg.default_base_url.clone());
+            let api_key = non_empty(&cfg.cad2d_api_key)
+                .unwrap_or_else(|| cfg.default_api_key.clone());
+            if is_trial {
+                let model = non_empty(&cfg.cad2d_trial_model)
+                    .or_else(|| non_empty(&cfg.cad2d_model))
+                    .unwrap_or_else(|| cfg.default_chat_model.clone());
+                ResolvedUpstreamTarget {
+                    base_url,
+                    api_key,
+                    chat_model: model.clone(),
+                    reasoner_model: model,
+                    cad_domain,
+                }
+            } else if let Some(override_model) = non_empty(&cfg.cad2d_model) {
+                ResolvedUpstreamTarget {
+                    base_url,
+                    api_key,
+                    chat_model: override_model.clone(),
+                    reasoner_model: override_model,
+                    cad_domain,
+                }
+            } else {
+                ResolvedUpstreamTarget {
+                    base_url,
+                    api_key,
+                    chat_model: cfg.default_chat_model.clone(),
+                    reasoner_model: cfg.default_reasoner_model.clone(),
+                    cad_domain,
+                }
+            }
+        }
+        Some(CadDomain::Cad3d) => {
+            let base_url = non_empty(&cfg.cad3d_base_url)
+                .unwrap_or_else(|| cfg.default_base_url.clone());
+            let api_key = non_empty(&cfg.cad3d_api_key)
+                .unwrap_or_else(|| cfg.default_api_key.clone());
+            if is_trial {
+                let model = non_empty(&cfg.cad3d_trial_model)
+                    .or_else(|| non_empty(&cfg.cad3d_model))
+                    .unwrap_or_else(|| cfg.default_chat_model.clone());
+                ResolvedUpstreamTarget {
+                    base_url,
+                    api_key,
+                    chat_model: model.clone(),
+                    reasoner_model: model,
+                    cad_domain,
+                }
+            } else if let Some(override_model) = non_empty(&cfg.cad3d_model) {
+                ResolvedUpstreamTarget {
+                    base_url,
+                    api_key,
+                    chat_model: override_model.clone(),
+                    reasoner_model: override_model,
+                    cad_domain,
+                }
+            } else {
+                ResolvedUpstreamTarget {
+                    base_url,
+                    api_key,
+                    chat_model: cfg.default_chat_model.clone(),
+                    reasoner_model: cfg.default_reasoner_model.clone(),
+                    cad_domain,
+                }
+            }
+        }
+        None => ResolvedUpstreamTarget {
+            base_url: cfg.default_base_url.clone(),
+            api_key: cfg.default_api_key.clone(),
+            chat_model: cfg.default_chat_model.clone(),
+            reasoner_model: cfg.default_reasoner_model.clone(),
+            cad_domain: None,
+        },
+    }
+}
+
+/// Structured client request to `POST /v1/ai/generate` (and `/v1/ai/cad/2d|3d/generate`).
 /// Clients CANNOT supply `system` prompts, raw `model` names, or arbitrary `max_tokens`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GenerateRequest {
@@ -346,5 +505,77 @@ mod tests {
                 .unwrap();
         assert!(p3d.messages[0].content.contains("pure-Dart OpenSCAD"));
         assert!(p3d.messages[0].content.contains("```scad"));
+    }
+
+    #[test]
+    fn cad_2d_and_3d_share_default_model_today_and_support_independent_overrides_later() {
+        let cad = find_app_by_id("cad2d").unwrap();
+        let req2d = GenerateRequest {
+            task: AiTaskKind::Generate,
+            prompt: "Draw a flange".into(),
+            context: None,
+            history: vec![],
+            options: GenerateOptions {
+                domain: Some("cad2d".into()),
+                ..GenerateOptions::default()
+            },
+            stream: false,
+        };
+        let req3d = GenerateRequest {
+            task: AiTaskKind::Generate,
+            prompt: "Model a gearbox".into(),
+            context: None,
+            history: vec![],
+            options: GenerateOptions {
+                domain: Some("cad3d".into()),
+                ..GenerateOptions::default()
+            },
+            stream: false,
+        };
+
+        // Current default: empty overrides -> 2D and 3D use the exact same model & provider.
+        let default_cfg = UpstreamRouteConfig {
+            default_base_url: "https://api.deepseek.com".into(),
+            default_api_key: "ds-key".into(),
+            default_chat_model: "deepseek-chat".into(),
+            default_reasoner_model: "deepseek-reasoner".into(),
+            cad2d_base_url: None,
+            cad2d_api_key: None,
+            cad2d_model: None,
+            cad2d_trial_model: None,
+            cad3d_base_url: None,
+            cad3d_api_key: None,
+            cad3d_model: None,
+            cad3d_trial_model: None,
+        };
+        let t2d = resolve_upstream_target(cad, &req2d, &default_cfg, false);
+        let t3d = resolve_upstream_target(cad, &req3d, &default_cfg, false);
+        assert_eq!(t2d.cad_domain, Some(CadDomain::Cad2d));
+        assert_eq!(t3d.cad_domain, Some(CadDomain::Cad3d));
+        assert_eq!(t2d.base_url, t3d.base_url);
+        assert_eq!(t2d.reasoner_model, t3d.reasoner_model);
+
+        // Future upgrade: point 3D to a stronger provider/model while keeping 2D on DeepSeek.
+        let upgraded_cfg = UpstreamRouteConfig {
+            cad2d_model: Some("deepseek-chat".into()),
+            cad3d_base_url: Some("https://generativelanguage.googleapis.com/v1beta/openai".into()),
+            cad3d_api_key: Some("gemini-key".into()),
+            cad3d_model: Some("gemini-2.5-pro".into()),
+            cad3d_trial_model: Some("gemini-2.5-flash".into()),
+            ..default_cfg
+        };
+        let u2d = resolve_upstream_target(cad, &req2d, &upgraded_cfg, false);
+        let u3d = resolve_upstream_target(cad, &req3d, &upgraded_cfg, false);
+        let u3d_trial = resolve_upstream_target(cad, &req3d, &upgraded_cfg, true);
+        assert_eq!(u2d.base_url, "https://api.deepseek.com");
+        assert_eq!(u2d.api_key, "ds-key");
+        assert_eq!(u2d.reasoner_model, "deepseek-chat");
+        assert_eq!(
+            u3d.base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(u3d.api_key, "gemini-key");
+        assert_eq!(u3d.reasoner_model, "gemini-2.5-pro");
+        assert_eq!(u3d_trial.chat_model, "gemini-2.5-flash");
     }
 }

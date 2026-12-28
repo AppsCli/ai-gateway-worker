@@ -30,7 +30,10 @@ mod worker_entry {
         mint_challenge_token, mint_session_token, verify_challenge_token, verify_session_token,
         SessionClaims, CHALLENGE_TOKEN_PREFIX, CHALLENGE_TTL_SECONDS, SESSION_TTL_SECONDS,
     };
-    use crate::upstream::{build_upstream_payload, GenerateRequest};
+    use crate::upstream::{
+        build_upstream_payload, resolve_upstream_target, CadDomain, GenerateRequest,
+        UpstreamRouteConfig,
+    };
 
     fn default_purpose() -> String {
         "exchange".into()
@@ -110,8 +113,12 @@ mod worker_entry {
             .post_async("/v1/auth/exchange", handle_exchange)
             .get_async("/v1/ai/quota", handle_quota)
             .post_async("/v1/ai/generate", handle_generate)
+            .post_async("/v1/ai/cad/2d/generate", handle_cad2d_generate)
+            .post_async("/v1/ai/cad/3d/generate", handle_cad3d_generate)
             .post_async("/v1/ai/trial/status", handle_trial_status)
             .post_async("/v1/ai/trial", handle_trial_generate)
+            .post_async("/v1/ai/cad/2d/trial", handle_cad2d_trial)
+            .post_async("/v1/ai/cad/3d/trial", handle_cad3d_trial)
             .run(req, env)
             .await
     }
@@ -636,8 +643,68 @@ mod worker_entry {
         }
     }
 
-    /// `POST /v1/ai/generate` — Task-locked AI generation forwarding to DeepSeek (SSE or JSON).
-    async fn handle_generate(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    fn env_opt_str(env: &Env, name: &str) -> Option<String> {
+        let v = env_str(env, name, "");
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn env_opt_secret(env: &Env, name: &str) -> Option<String> {
+        let s = env.secret(name).ok()?.to_string();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn upstream_route_config(
+        env: &Env,
+        default_api_key: String,
+    ) -> UpstreamRouteConfig {
+        UpstreamRouteConfig {
+            default_base_url: env_str(env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            default_api_key,
+            default_chat_model: env_str(env, "DEEPSEEK_CHAT_MODEL", "deepseek-chat"),
+            default_reasoner_model: env_str(env, "DEEPSEEK_REASONER_MODEL", "deepseek-reasoner"),
+            cad2d_base_url: env_opt_str(env, "CAD2D_BASE_URL"),
+            cad2d_api_key: env_opt_secret(env, "CAD2D_API_KEY"),
+            cad2d_model: env_opt_str(env, "CAD2D_MODEL"),
+            cad2d_trial_model: env_opt_str(env, "CAD2D_TRIAL_MODEL"),
+            cad3d_base_url: env_opt_str(env, "CAD3D_BASE_URL"),
+            cad3d_api_key: env_opt_secret(env, "CAD3D_API_KEY"),
+            cad3d_model: env_opt_str(env, "CAD3D_MODEL"),
+            cad3d_trial_model: env_opt_str(env, "CAD3D_TRIAL_MODEL"),
+        }
+    }
+
+    /// `POST /v1/ai/generate` — Task-locked AI generation forwarding to upstream (SSE or JSON).
+    async fn handle_generate(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        handle_generate_inner(req, ctx, None).await
+    }
+
+    /// `POST /v1/ai/cad/2d/generate` — Dedicated 2D CAD generation endpoint (shares
+    /// membership & 50/day quota with `/v1/ai/cad/3d/generate`, independently routable).
+    async fn handle_cad2d_generate(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        handle_generate_inner(req, ctx, Some(CadDomain::Cad2d)).await
+    }
+
+    /// `POST /v1/ai/cad/3d/generate` — Dedicated 3D CAD generation endpoint (shares
+    /// membership & 50/day quota with `/v1/ai/cad/2d/generate`, independently routable).
+    async fn handle_cad3d_generate(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        handle_generate_inner(req, ctx, Some(CadDomain::Cad3d)).await
+    }
+
+    async fn handle_generate_inner(
+        mut req: Request,
+        ctx: RouteContext<()>,
+        forced_domain: Option<CadDomain>,
+    ) -> Result<Response> {
         let Some(token) = extract_bearer(&req) else {
             return err_response(401, "missing_token", "Authorization: Bearer token required");
         };
@@ -653,29 +720,49 @@ mod worker_entry {
         let Some(app) = find_app_by_id(&claims.app_id) else {
             return err_response(403, "unknown_app", "session app_id not registered");
         };
+        if let Some(domain) = forced_domain {
+            let allowed = app.app_id == "cad2d"
+                || (domain == CadDomain::Cad3d && app.app_id == "cad3d");
+            if !allowed {
+                return err_response(
+                    403,
+                    "app_route_mismatch",
+                    "session app_id is not authorized for CAD 2D/3D endpoint",
+                );
+            }
+        }
 
-        let gen_req: GenerateRequest = match req.json().await {
+        let mut gen_req: GenerateRequest = match req.json().await {
             Ok(r) => r,
             Err(e) => return err_response(400, "bad_json", format!("invalid JSON: {e}")),
         };
+        if let Some(domain) = forced_domain {
+            gen_req.options.domain = Some(domain.as_str().to_string());
+        }
 
-        let chat_model = env_str(&ctx.env, "DEEPSEEK_CHAT_MODEL", "deepseek-chat");
-        let reasoner_model = env_str(&ctx.env, "DEEPSEEK_REASONER_MODEL", "deepseek-reasoner");
+        let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                return err_response(500, "misconfigured", "DEEPSEEK_API_KEY is not configured")
+            }
+        };
+        let route_cfg = upstream_route_config(&ctx.env, deepseek_key);
+        let target = resolve_upstream_target(app, &gen_req, &route_cfg, false);
         let is_sandbox = claims.env.eq_ignore_ascii_case("Sandbox");
 
         let (upstream_payload, est_tokens) = match build_upstream_payload(
             app,
             &gen_req,
-            &chat_model,
-            &reasoner_model,
+            &target.chat_model,
+            &target.reasoner_model,
             is_sandbox,
         ) {
             Ok(v) => v,
             Err(e) => return err_response(400, "invalid_request", e),
         };
 
-        // Atomically enforce shared iOS + macOS daily quota (50/day Prod, 15/day Sandbox)
-        // + per-minute RPM limit + global daily circuit breaker.
+        // Atomically enforce shared iOS + macOS (and shared 2D + 3D CAD) daily quota
+        // (50/day Prod, 15/day Sandbox) + per-minute RPM limit + global daily circuit breaker.
         let db = ctx.env.d1("DB")?;
         let policy = quota_policy(&ctx.env);
         let attest_mode = env_str(&ctx.env, "APP_ATTEST_MODE", "preferred");
@@ -695,20 +782,16 @@ mod worker_entry {
             Err((status, msg)) => return err_response(status, "quota_exceeded", msg),
         };
 
-        let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
-            Ok(s) => s.to_string(),
-            Err(_) => {
-                return err_response(500, "misconfigured", "DEEPSEEK_API_KEY is not configured")
-            }
-        };
-        let base_url = env_str(&ctx.env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com");
-        let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        let endpoint = format!(
+            "{}/v1/chat/completions",
+            target.base_url.trim_end_matches('/')
+        );
 
         let payload_json = serde_json::to_string(&upstream_payload)
             .map_err(|e| worker::Error::RustError(e.to_string()))?;
 
         let mut upstream_resp =
-            post_upstream(&endpoint, &deepseek_key, &payload_json).await;
+            post_upstream(&endpoint, &target.api_key, &payload_json).await;
 
         // Optional fallback upstream when primary returns 5xx / 429 and fallback secrets exist.
         let should_fallback = match &upstream_resp {
@@ -758,6 +841,9 @@ mod worker_entry {
         let _ = headers.set("X-AI-Quota-Used", &quota.used_today.to_string());
         let _ = headers.set("X-AI-Quota-Remaining", &quota.remaining_today.to_string());
         let _ = headers.set("X-AI-Quota-Day", &quota.utc_day);
+        if let Some(d) = target.cad_domain {
+            let _ = headers.set("X-AI-Cad-Domain", d.as_str());
+        }
         let _ = headers.set("Cache-Control", "no-store");
         Ok(resp)
     }
@@ -808,7 +894,27 @@ mod worker_entry {
     /// free AI trial generations, backed by Apple DeviceCheck 2-bit hardware state
     /// (survives app uninstall, reinstall, and factory reset) + optional App Attest
     /// + D1 per-IP and global daily circuit breakers + atomic in-flight lock.
-    async fn handle_trial_generate(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    async fn handle_trial_generate(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        handle_trial_inner(req, ctx, None).await
+    }
+
+    /// `POST /v1/ai/cad/2d/trial` — Dedicated 2D CAD free-trial endpoint (shares the
+    /// same 3 lifetime DeviceCheck tries with `/v1/ai/cad/3d/trial`, independently routable).
+    async fn handle_cad2d_trial(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        handle_trial_inner(req, ctx, Some(CadDomain::Cad2d)).await
+    }
+
+    /// `POST /v1/ai/cad/3d/trial` — Dedicated 3D CAD free-trial endpoint (shares the
+    /// same 3 lifetime DeviceCheck tries with `/v1/ai/cad/2d/trial`, independently routable).
+    async fn handle_cad3d_trial(req: Request, ctx: RouteContext<()>) -> Result<Response> {
+        handle_trial_inner(req, ctx, Some(CadDomain::Cad3d)).await
+    }
+
+    async fn handle_trial_inner(
+        mut req: Request,
+        ctx: RouteContext<()>,
+        forced_domain: Option<CadDomain>,
+    ) -> Result<Response> {
         let client_ip = req
             .headers()
             .get("CF-Connecting-IP")
@@ -816,13 +922,27 @@ mod worker_entry {
             .flatten()
             .unwrap_or_else(|| "unknown".into());
 
-        let body: TrialGenerateRequest = match req.json().await {
+        let mut body: TrialGenerateRequest = match req.json().await {
             Ok(b) => b,
             Err(e) => return err_response(400, "bad_json", format!("invalid JSON: {e}")),
         };
+        if let Some(domain) = forced_domain {
+            body.generate.options.domain = Some(domain.as_str().to_string());
+        }
         let Some(app) = find_app_by_id(&body.app_id) else {
             return err_response(400, "unknown_app", "unknown app_id");
         };
+        if let Some(domain) = forced_domain {
+            let allowed = app.app_id == "cad2d"
+                || (domain == CadDomain::Cad3d && app.app_id == "cad3d");
+            if !allowed {
+                return err_response(
+                    403,
+                    "app_route_mismatch",
+                    "app_id is not authorized for CAD 2D/3D trial endpoint",
+                );
+            }
+        }
         if let Err(e) = validate_device_token_format(&body.device_token) {
             return err_response(400, "invalid_device_token", e);
         }
@@ -919,12 +1039,24 @@ mod worker_entry {
                 return err_response(400, "context_too_large", "free trial context max 16 KB");
             }
         }
-        let chat_model = env_str(&ctx.env, "DEEPSEEK_CHAT_MODEL", "deepseek-chat");
-        let (mut upstream_payload, _) =
-            match build_upstream_payload(app, &trial_gen, &chat_model, &chat_model, true) {
-                Ok(v) => v,
-                Err(e) => return err_response(400, "invalid_request", e),
-            };
+        let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                return err_response(500, "misconfigured", "DEEPSEEK_API_KEY is not configured")
+            }
+        };
+        let route_cfg = upstream_route_config(&ctx.env, deepseek_key);
+        let target = resolve_upstream_target(app, &trial_gen, &route_cfg, true);
+        let (mut upstream_payload, _) = match build_upstream_payload(
+            app,
+            &trial_gen,
+            &target.chat_model,
+            &target.reasoner_model,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(e) => return err_response(400, "invalid_request", e),
+        };
         upstream_payload.max_tokens = upstream_payload.max_tokens.min(3072);
 
         // 3. Acquire short-lived atomic in-flight lock to prevent concurrent TOCTOU bypass
@@ -986,19 +1118,16 @@ mod worker_entry {
             Err((status, code, msg)) => return err_response(status, code, msg),
         };
 
-        // 5. Forward to DeepSeek chat model.
-        let deepseek_key = match ctx.env.secret("DEEPSEEK_API_KEY") {
-            Ok(s) => s.to_string(),
-            Err(_) => {
-                return err_response(500, "misconfigured", "DEEPSEEK_API_KEY is not configured")
-            }
-        };
-        let base_url = env_str(&ctx.env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com");
-        let endpoint = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+        // 5. Forward to resolved upstream model (default DeepSeek chat; independently
+        //    overridable for CAD 2D vs CAD 3D via CAD2D_* / CAD3D_* Worker settings).
+        let endpoint = format!(
+            "{}/v1/chat/completions",
+            target.base_url.trim_end_matches('/')
+        );
         let payload_json = serde_json::to_string(&upstream_payload)
             .map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-        let mut resp = match post_upstream(&endpoint, &deepseek_key, &payload_json).await {
+        let mut resp = match post_upstream(&endpoint, &target.api_key, &payload_json).await {
             Ok(r) => r,
             Err(e) => return err_response(502, "upstream_failed", e),
         };
@@ -1021,6 +1150,9 @@ mod worker_entry {
         let _ = headers.set("X-AI-Trial-Limit", &next_bits.limit.to_string());
         let _ = headers.set("X-AI-Trial-Used", &next_bits.used.to_string());
         let _ = headers.set("X-AI-Trial-Remaining", &next_bits.remaining.to_string());
+        if let Some(d) = target.cad_domain {
+            let _ = headers.set("X-AI-Cad-Domain", d.as_str());
+        }
         let _ = headers.set("Cache-Control", "no-store");
         Ok(resp)
     }
