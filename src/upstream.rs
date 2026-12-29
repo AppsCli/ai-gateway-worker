@@ -216,6 +216,8 @@ pub struct UpstreamChatPayload {
     pub messages: Vec<UpstreamMessage>,
     pub max_tokens: u32,
     pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
 }
 
 /// Validates input bounds and builds a task-locked OpenAI-compatible payload
@@ -324,12 +326,19 @@ pub fn build_upstream_payload(
     let est_input_chars: usize = messages.iter().map(|m| m.content.len()).sum();
     let est_tokens = ((est_input_chars / 3) as u64).saturating_add((max_tokens / 2) as u64);
 
+    let response_format = if app.app_id == "circuit" {
+        Some(serde_json::json!({ "type": "json_object" }))
+    } else {
+        None
+    };
+
     Ok((
         UpstreamChatPayload {
             model,
             messages,
             max_tokens,
             stream: req.stream,
+            response_format,
         },
         est_tokens,
     ))
