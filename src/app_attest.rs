@@ -170,11 +170,21 @@ pub fn extract_app_attest_cert_nonce(leaf_cert_der: &[u8]) -> Result<[u8; 32], S
     Err("App Attest leaf certificate missing nonce extension 1.2.840.113635.100.8.2".into())
 }
 
-/// Computes the expected App Attest nonce: `SHA256(authData || SHA256(challenge))`.
+/// Computes the expected App Attest attestation nonce: `SHA256(authData || SHA256(challenge))`.
 pub fn expected_attestation_nonce(auth_data: &[u8], challenge: &str) -> [u8; 32] {
-    let client_data_hash = sha256(challenge.as_bytes());
-    let mut buf = Vec::with_capacity(auth_data.len() + 32);
-    buf.extend_from_slice(auth_data);
+    expected_assertion_nonce(auth_data, challenge.as_bytes())
+}
+
+/// Computes the App Attest assertion nonce signed by Secure Enclave:
+/// `nonce = SHA256(authenticatorData || SHA256(clientData))`.
+///
+/// Apple's Secure Enclave signs `nonce` using `ecdsaSignatureMessageX962SHA256`,
+/// meaning the ECDSA signature covers `SHA256(nonce)` (i.e. `nonce` is passed as
+/// the message to ECDSA-SHA256 verification).
+pub fn expected_assertion_nonce(authenticator_data: &[u8], client_data_bytes: &[u8]) -> [u8; 32] {
+    let client_data_hash = sha256(client_data_bytes);
+    let mut buf = Vec::with_capacity(authenticator_data.len() + 32);
+    buf.extend_from_slice(authenticator_data);
     buf.extend_from_slice(&client_data_hash);
     sha256(&buf)
 }
@@ -335,16 +345,16 @@ pub async fn verify_assertion(
         ));
     }
 
-    // Apple App Attest signs: SHA256(authenticatorData || SHA256(clientData))
-    // Web Crypto ECDSA(SHA-256) hashes the message once, so we pass
-    // (authenticatorData || SHA256(clientData)) as the message!
-    let client_hash = sha256(client_data_bytes);
-    let mut signed_msg = Vec::with_capacity(parsed.authenticator_data.len() + 32);
-    signed_msg.extend_from_slice(&parsed.authenticator_data);
-    signed_msg.extend_from_slice(&client_hash);
+    // Apple App Attest assertion verification (see Apple "Validating Apps That Connect to Your Server"):
+    // 1. clientDataHash = SHA256(clientData)
+    // 2. nonce = SHA256(authenticatorData || clientDataHash)
+    // 3. Secure Enclave signs `nonce` with ecdsaSignatureMessageX962SHA256 (which hashes `nonce`
+    //    with SHA-256 once more). Web Crypto ECDSA(SHA-256) hashes its `message` once, so we
+    //    pass the 32-byte `nonce` as the message.
+    let nonce = expected_assertion_nonce(&parsed.authenticator_data, client_data_bytes);
 
     let raw_sig = der_ecdsa_sig_to_raw(&parsed.signature_der, EcCurve::P256)?;
-    let ok = subtle::verify_ecdsa_p256_raw_key(stored_pub_key_uncompressed, &raw_sig, &signed_msg)
+    let ok = subtle::verify_ecdsa_p256_raw_key(stored_pub_key_uncompressed, &raw_sig, &nonce)
         .await?;
     if !ok {
         return Err("App Attest assertion ECDSA signature invalid".into());
@@ -407,5 +417,18 @@ mod tests {
         assert_eq!(parsed.rp_id_hash, rp_hash);
         assert_eq!(parsed.sign_count, 42);
         assert_eq!(parsed.signature_der, sig);
+    }
+
+    #[test]
+    fn assertion_nonce_hashes_authenticator_data_and_client_data_hash() {
+        let auth_data = vec![0x11u8; 37];
+        let client_data = b"chal-123:circuit:trial:deadbeef";
+        let expected_client_hash = sha256(client_data);
+        let mut composite = Vec::with_capacity(37 + 32);
+        composite.extend_from_slice(&auth_data);
+        composite.extend_from_slice(&expected_client_hash);
+        let expected = sha256(&composite);
+
+        assert_eq!(expected_assertion_nonce(&auth_data, client_data), expected);
     }
 }
