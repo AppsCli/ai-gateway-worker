@@ -261,13 +261,13 @@ mod tests {
         let p = QuotaPolicy {
             prod_daily_limit: 50,
             unattested_prod_daily_limit: 25,
-            sandbox_daily_limit: 15,
+            sandbox_daily_limit: 200,
             rpm_limit: 6,
             global_daily_token_cap: 1_000_000_000,
         };
         assert_eq!(p.daily_limit_for("Production", true, "preferred"), 50);
         assert_eq!(p.daily_limit_for("Production", false, "preferred"), 25);
-        assert_eq!(p.daily_limit_for("Sandbox", false, "preferred"), 15);
-        assert_eq!(p.daily_limit_for("Sandbox", true, "strict"), 15);
+        assert_eq!(p.daily_limit_for("Sandbox", false, "preferred"), 200);
+        assert_eq!(p.daily_limit_for("Sandbox", true, "strict"), 200);
     }
 }

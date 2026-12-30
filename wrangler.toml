@@ -32,7 +32,7 @@ APPLE_SERVER_API_REQUIRED = "false"
 
 # Shared daily quota per Apple subscription (shared across iPhone + iPad + macOS!)
 DAILY_QUOTA_PROD = "50"
-DAILY_QUOTA_SANDBOX = "15"
+DAILY_QUOTA_SANDBOX = "200"
 DAILY_QUOTA_UNATTESTED_PROD = "25"
 
 # Burst protection per subscription (requests per minute)

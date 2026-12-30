@@ -151,7 +151,7 @@ mod worker_entry {
         QuotaPolicy {
             prod_daily_limit: env_u32(env, "DAILY_QUOTA_PROD", 50),
             unattested_prod_daily_limit: env_u32(env, "DAILY_QUOTA_UNATTESTED_PROD", 25),
-            sandbox_daily_limit: env_u32(env, "DAILY_QUOTA_SANDBOX", 15),
+            sandbox_daily_limit: env_u32(env, "DAILY_QUOTA_SANDBOX", 200),
             rpm_limit: env_u32(env, "RPM_LIMIT_PER_SUB", 6),
             global_daily_token_cap: env_u64(env, "GLOBAL_DAILY_TOKEN_CAP", 1_000_000_000),
         }
@@ -762,7 +762,7 @@ mod worker_entry {
         };
 
         // Atomically enforce shared iOS + macOS (and shared 2D + 3D CAD) daily quota
-        // (50/day Prod, 15/day Sandbox) + per-minute RPM limit + global daily circuit breaker.
+        // (50/day Prod, 200/day Sandbox) + per-minute RPM limit + global daily circuit breaker.
         let db = ctx.env.d1("DB")?;
         let policy = quota_policy(&ctx.env);
         let attest_mode = env_str(&ctx.env, "APP_ATTEST_MODE", "preferred");

@@ -64,7 +64,7 @@ sub_hash = SHA256(app_id + ":" + originalTransactionId)
     AND (minute_bucket != :cur_minute OR minute_count < :rpm_limit)
   ```
 - 即使 iPhone 和 Mac 同一毫秒并发点击，原子 `WHERE` 条件也会保证当天总次数严格 ≤ 50 次，绝不会变成 100 次。
-- **Sandbox 审核保护**：苹果审核员使用 Sandbox 账号测正式包时，Worker 放行 `environment == "Sandbox"`，但自动限制为 **15 次/天**、强制走 `chat` 模型（转发上游省略 `max_tokens`，由上游模型决定输出上限），既确保过审又防止刷沙盒。
+- **Sandbox 审核保护**：苹果审核员使用 Sandbox 账号测正式包时，Worker 放行 `environment == "Sandbox"`，自动限制为 **200 次/天**、强制走 `chat` 模型（转发上游省略 `max_tokens`，由上游模型决定输出上限），既确保充分测试与过审又防止无限刷沙盒。
 - **旧版 macOS (< 14) / 模拟器降级**：默认 `APP_ATTEST_MODE = "preferred"`，未携带 App Attest 断言的正式订阅自动限制为 `DAILY_QUOTA_UNATTESTED_PROD = 25` 次/天（待全量设备支持后可在 `wrangler.toml` 一键切为 `"strict"`）。
 
 ### 2.4 每台物理设备终身 3 次免费体验（Apple DeviceCheck 2-bit 硬件防薅）
