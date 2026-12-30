@@ -153,7 +153,7 @@ mod worker_entry {
             unattested_prod_daily_limit: env_u32(env, "DAILY_QUOTA_UNATTESTED_PROD", 25),
             sandbox_daily_limit: env_u32(env, "DAILY_QUOTA_SANDBOX", 15),
             rpm_limit: env_u32(env, "RPM_LIMIT_PER_SUB", 6),
-            global_daily_token_cap: env_u64(env, "GLOBAL_DAILY_TOKEN_CAP", 20_000_000),
+            global_daily_token_cap: env_u64(env, "GLOBAL_DAILY_TOKEN_CAP", 1_000_000_000),
         }
     }
 
@@ -1027,18 +1027,22 @@ mod worker_entry {
             }
         }
 
-        // 2. Validate & tightly cap trial input (prompt <= 1500 chars, context auto-trimmed
-        //    to 16 KB on a UTF-8 char boundary so open drawings never fail with 400, chat model only).
+        // 2. Validate trial input (1M-char prompt cap, context auto-trimmed to app limit
+        //    on a UTF-8 char boundary so open drawings never fail with 400, chat model only).
         let mut trial_gen = body.generate.clone();
         trial_gen.history.clear();
         trial_gen.options.prefer_reasoner = false;
-        if trial_gen.prompt.trim().chars().count() > 1500 {
-            return err_response(400, "prompt_too_long", "free trial prompt max 1500 chars");
+        if trial_gen.prompt.trim().chars().count() > app.max_prompt_chars {
+            return err_response(
+                400,
+                "prompt_too_long",
+                format!("free trial prompt max {} chars", app.max_prompt_chars),
+            );
         }
         if let Some(ctx_str) = &mut trial_gen.context {
-            const MAX_TRIAL_CTX_BYTES: usize = 16 * 1024;
-            if ctx_str.len() > MAX_TRIAL_CTX_BYTES {
-                let mut cut = MAX_TRIAL_CTX_BYTES;
+            let max_trial_ctx_bytes = app.max_context_bytes;
+            if ctx_str.len() > max_trial_ctx_bytes {
+                let mut cut = max_trial_ctx_bytes;
                 while cut > 0 && !ctx_str.is_char_boundary(cut) {
                     cut -= 1;
                 }
@@ -1053,7 +1057,7 @@ mod worker_entry {
         };
         let route_cfg = upstream_route_config(&ctx.env, deepseek_key);
         let target = resolve_upstream_target(app, &trial_gen, &route_cfg, true);
-        let (mut upstream_payload, _) = match build_upstream_payload(
+        let (upstream_payload, _) = match build_upstream_payload(
             app,
             &trial_gen,
             &target.chat_model,
@@ -1063,7 +1067,6 @@ mod worker_entry {
             Ok(v) => v,
             Err(e) => return err_response(400, "invalid_request", e),
         };
-        upstream_payload.max_tokens = upstream_payload.max_tokens.min(4096);
 
         // 3. Acquire short-lived atomic in-flight lock to prevent concurrent TOCTOU bypass
         //    across Apple DeviceCheck query_two_bits -> update_two_bits.

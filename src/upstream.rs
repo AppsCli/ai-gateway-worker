@@ -214,7 +214,8 @@ pub struct UpstreamMessage {
 pub struct UpstreamChatPayload {
     pub model: String,
     pub messages: Vec<UpstreamMessage>,
-    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<serde_json::Value>,
@@ -254,11 +255,7 @@ pub fn build_upstream_payload(
         (ModelTier::Chat, false) => chat_model.to_string(),
         (ModelTier::Reasoner, false) => reasoner_model.to_string(),
     };
-    let max_tokens = if is_sandbox {
-        app.max_output_tokens.min(4096)
-    } else {
-        app.max_output_tokens
-    };
+    let max_tokens = app.max_output_tokens;
 
     let mut sys = String::from(app.system_prompt_for_domain(req.options.domain.as_deref()));
     sys.push_str("\nTask mode: ");
@@ -281,19 +278,19 @@ pub fn build_upstream_payload(
         sys.push_str(&format!("\nReply explanation language: {lang}."));
     }
 
-    let mut messages = Vec::with_capacity(2 + req.history.len().min(6));
+    let mut messages = Vec::with_capacity(2 + req.history.len().min(50));
     messages.push(UpstreamMessage {
         role: "system".into(),
         content: sys,
     });
 
-    // Keep at most the last 6 history turns (only user/assistant roles, capped length).
-    let start = req.history.len().saturating_sub(6);
+    // Keep at most the last 50 history turns (only user/assistant roles, 1M-char cap).
+    let start = req.history.len().saturating_sub(50);
     for turn in &req.history[start..] {
         if turn.role != "user" && turn.role != "assistant" {
             continue;
         }
-        let clipped: String = turn.content.trim().chars().take(2000).collect();
+        let clipped: String = turn.content.trim().chars().take(1_000_000).collect();
         if !clipped.is_empty() {
             messages.push(UpstreamMessage {
                 role: turn.role.clone(),
@@ -324,7 +321,8 @@ pub fn build_upstream_payload(
     });
 
     let est_input_chars: usize = messages.iter().map(|m| m.content.len()).sum();
-    let est_tokens = ((est_input_chars / 3) as u64).saturating_add((max_tokens / 2) as u64);
+    let est_output_tokens = max_tokens.map(|m| (m / 2) as u64).unwrap_or(4096);
+    let est_tokens = ((est_input_chars / 3) as u64).saturating_add(est_output_tokens);
 
     let response_format = if app.app_id == "circuit" {
         Some(serde_json::json!({ "type": "json_object" }))
@@ -467,7 +465,7 @@ mod tests {
         let svg = find_app_by_id("svg").unwrap();
         let req = GenerateRequest {
             task: AiTaskKind::Generate,
-            prompt: "a".repeat(3000),
+            prompt: "a".repeat(1_000_001),
             context: None,
             history: vec![],
             options: GenerateOptions::default(),
@@ -476,6 +474,28 @@ mod tests {
         assert!(
             build_upstream_payload(svg, &req, "deepseek-chat", "deepseek-reasoner", false).is_err()
         );
+    }
+
+    #[test]
+    fn omits_max_tokens_in_serialized_upstream_payload() {
+        let cad = find_app_by_id("cad2d").unwrap();
+        let req = GenerateRequest {
+            task: AiTaskKind::Generate,
+            prompt: "a".repeat(100_000),
+            context: Some("b".repeat(1_000_000)),
+            history: vec![],
+            options: GenerateOptions::default(),
+            stream: true,
+        };
+        for is_sandbox in [false, true] {
+            let (payload, est) =
+                build_upstream_payload(cad, &req, "deepseek-chat", "deepseek-reasoner", is_sandbox)
+                    .unwrap();
+            assert_eq!(payload.max_tokens, None);
+            let json = serde_json::to_string(&payload).unwrap();
+            assert!(!json.contains("max_tokens"), "payload unexpectedly contained max_tokens: {json}");
+            assert!(est > 0);
+        }
     }
 
     #[test]

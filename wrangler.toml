@@ -39,7 +39,7 @@ DAILY_QUOTA_UNATTESTED_PROD = "25"
 RPM_LIMIT_PER_SUB = "6"
 
 # Global daily token hard cap (circuit breaker across all paid users)
-GLOBAL_DAILY_TOKEN_CAP = "20000000"
+GLOBAL_DAILY_TOKEN_CAP = "1000000000"
 
 # Lifetime 3-try free trial guards (Apple DeviceCheck 2-bit hardware state)
 ALLOW_DEV_DEVICECHECK = "true"

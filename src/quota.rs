@@ -263,7 +263,7 @@ mod tests {
             unattested_prod_daily_limit: 25,
             sandbox_daily_limit: 15,
             rpm_limit: 6,
-            global_daily_token_cap: 20_000_000,
+            global_daily_token_cap: 1_000_000_000,
         };
         assert_eq!(p.daily_limit_for("Production", true, "preferred"), 50);
         assert_eq!(p.daily_limit_for("Production", false, "preferred"), 25);

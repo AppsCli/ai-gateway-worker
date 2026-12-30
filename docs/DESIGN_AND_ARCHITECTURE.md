@@ -64,7 +64,7 @@ sub_hash = SHA256(app_id + ":" + originalTransactionId)
     AND (minute_bucket != :cur_minute OR minute_count < :rpm_limit)
   ```
 - 即使 iPhone 和 Mac 同一毫秒并发点击，原子 `WHERE` 条件也会保证当天总次数严格 ≤ 50 次，绝不会变成 100 次。
-- **Sandbox 审核保护**：苹果审核员使用 Sandbox 账号测正式包时，Worker 放行 `environment == "Sandbox"`，但自动限制为 **15 次/天**、强制 `deepseek-chat` 与 `max_tokens <= 4096`，既确保过审又防止刷沙盒。
+- **Sandbox 审核保护**：苹果审核员使用 Sandbox 账号测正式包时，Worker 放行 `environment == "Sandbox"`，但自动限制为 **15 次/天**、强制走 `chat` 模型（转发上游省略 `max_tokens`，由上游模型决定输出上限），既确保过审又防止刷沙盒。
 - **旧版 macOS (< 14) / 模拟器降级**：默认 `APP_ATTEST_MODE = "preferred"`，未携带 App Attest 断言的正式订阅自动限制为 `DAILY_QUOTA_UNATTESTED_PROD = 25` 次/天（待全量设备支持后可在 `wrangler.toml` 一键切为 `"strict"`）。
 
 ### 2.4 每台物理设备终身 3 次免费体验（Apple DeviceCheck 2-bit 硬件防薅）
@@ -79,7 +79,7 @@ sub_hash = SHA256(app_id + ":" + originalTransactionId)
 - **四重防刷叠加**：
   1. Apple DeviceCheck 2-bit 硬件位先扣减再转发上游（并发请求无法双花）；
   2. 叠加 App Attest 断言校验，阻断非正版包/脱机脚本；
-  3. 免费试用严格锁定低成本模型（`deepseek-chat`）、`max_tokens <= 3072`、单轮 Prompt ≤ 1000 字、上下文 ≤ 16KB（单次成本约 \$0.002）；
+  3. 免费试用锁定低成本模型（`deepseek-chat` / `*_TRIAL_MODEL`），单轮 Prompt ≤ 100 万字、上下文 ≤ 4MB（超限自动按 UTF-8 字符边界截断），转发上游省略 `max_tokens`；
   4. D1 叠加 `GLOBAL_DAILY_TRIAL_CAP = 300`（全站单日总成本硬封顶 < \$0.8/天）与 `TRIAL_IP_DAILY_CAP = 10`（防局域网机房群控）。
 
 ---
@@ -88,7 +88,7 @@ sub_hash = SHA256(app_id + ":" + originalTransactionId)
 
 ### 3.1 禁止通用代理（Prompt Firewall）
 - 客户端**不能**指定 `system` prompt、`model` 名称或 `max_tokens`。
-- Worker 按会话中的 `app_id` 强制注入服务端 System Prompt，自动剥离历史消息中的 `system`/`tool` 角色，限制 prompt ≤ 2500 字、context ≤ 48KB、历史最多保留 6 轮。
+- Worker 按会话中的 `app_id` 强制注入服务端 System Prompt，自动剥离历史消息中的 `system`/`tool` 角色，限制 prompt ≤ 100 万字、context ≤ 4MB、历史最多保留 50 轮（每轮 ≤ 100 万字），转发上游时不额外限制 `max_tokens`。
 
 ### 3.2 成本核算（DeepSeek 定价基准）
 - 订阅收入：
@@ -98,7 +98,7 @@ sub_hash = SHA256(app_id + ":" + originalTransactionId)
 - 实际平均月消耗（普通用户月均 40~120 次）：**\$0.15 ~ \$0.45 / 月**（毛利率 > 75%）。
 - 极端兜底：
   - D1 每订阅每天 50 次硬上限 + 每分钟 6 次突发限流；
-  - Worker 全局 `GLOBAL_DAILY_TOKEN_CAP` 熔断开关（默认 2000 万 Token/天）；
+  - Worker 全局 `GLOBAL_DAILY_TOKEN_CAP` 熔断开关（默认 10 亿 Token/天）；
   - DeepSeek 控制台设置月度消费硬上限。
 
 ### 3.3 Cloudflare 免费版资源预算
